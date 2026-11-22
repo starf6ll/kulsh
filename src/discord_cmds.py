@@ -100,6 +100,7 @@ from src.util import (
     is_paid_model,
     premium_functions_enabled,
     process_ai_response,
+    recent_messages,
     recent_user_message_ids,
     read_log_tail,
     save_user_configs,
@@ -174,15 +175,13 @@ async def search_with_anim_ds(message: discord.Message, query: str) -> list[Any]
             h = _host_of(r.get("url", ""))
             if h and h not in domains:
                 domains.append(h)
-        if not domains:
-            domains = ["wikipedia.org", "duckduckgo.com"]
         for h in domains[:5]:
             emoji = random.choice(SEARCH_ANIM_EMOJIS)
             try:
                 await status.edit(content=f"{emoji} читаю {h}")
             except Exception:
                 pass
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.4)
         try:
             await status.delete()
         except Exception:
@@ -447,7 +446,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                 f"Текст страниц:\n{context}\n\n"
                 f"Ответь по существу: {orig_user_text or 'перескажи главное'}. Живо, своими словами."
             )
-            answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="ds")
+            answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"ds_{chat_id}"),
+                                            chat_id=chat_id, user_id=user_id, platform="ds")
 
     # ---- файловые действия ----
     ws_reports: list[tuple[str, str]] = []
@@ -506,12 +506,17 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                 follow_prompt = (
                     f"Пользователь спросил: {orig_user_text}\n\n"
                     f"Ты выполнил поиск: {query}\n\nРезультаты:\n{context}\n\n"
-                    f"Ответь на основе результатов, живо и по делу. Можешь использовать утилиты (!separate, !draw и др.). "
-                    f"Ссылки вставлять не обязан — они уже у бота в контексте."
+                    f"Ответь на основе результатов, живо и по делу. Ссылки вставлять не обязан."
                 )
-                answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="ds")
             else:
-                answer_raw = tr(lang, "search_nothing")
+                follow_prompt = (
+                    f"Пользователь написал: {orig_user_text}\n\n"
+                    f"Ты хотел поискать в интернете: {query}, но выдача пустая или поиск не сработал. "
+                    f"Ответь сам, по-человечески и коротко: что знаешь по теме, и если нужны свежие данные — "
+                    f"скажи, что сейчас не нашлось, предложи уточнить запрос. Не пиши шаблонами."
+                )
+            answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"ds_{chat_id}"),
+                                            chat_id=chat_id, user_id=user_id, platform="ds")
 
     # ---- !recall_media (с ID и без) ----
     rm_id: int | None = None
@@ -782,9 +787,12 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                                           user_id, query, outgoing)
                 report = None
                 if not result.get("ok") or not clean_segments:
-                    report = await agent.describe_tell("ds", chat_id, user_id, result)
+                    report = await agent.describe_tell("ds", chat_id, user_id, result,
+                                                       user_text=orig_user_text)
             except ValueError:
-                report = "не понял, кому и что отправить"
+                report = await agent.describe_tell("ds", chat_id, user_id,
+                                                   {"ok": False, "reason": "empty"},
+                                                   user_text=orig_user_text)
             if report:
                 agent_reports.append(report)
         elif action.startswith("notify_owner:"):
@@ -820,7 +828,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         else:
             follow_prompt = "Не удалось получить инфо о сервере. Скажи кратко."
         try:
-            gi_answer = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="ds")
+            gi_answer = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"ds_{chat_id}"),
+                                           chat_id=chat_id, user_id=user_id, platform="ds")
             if gi_answer and gi_answer.strip():
                 extra_segments.extend(clean_extra_text(gi_answer))
         except Exception as e:
@@ -847,7 +856,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         else:
             follow_prompt = "Не удалось получить инфо о пользователе. Скажи об этом."
         try:
-            ui_answer = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="ds")
+            ui_answer = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"ds_{chat_id}"),
+                                           chat_id=chat_id, user_id=user_id, platform="ds")
             if ui_answer and ui_answer.strip():
                 extra_segments.extend(clean_extra_text(ui_answer))
         except Exception as e:
@@ -994,7 +1004,7 @@ def ds_config_embed(chat_id: int, user_id: int, is_dm: bool = False) -> discord.
         embed.add_field(name="🌐 Язык", value=lang_disp, inline=True)
         embed.add_field(name="🌓 Тема", value=theme_disp, inline=True)
         embed.add_field(name="🧠 Модель", value=model_display_name(cfg.get("model"), lang), inline=True)
-        embed.add_field(name="⚡ Усилие", value=effort_disp, inline=True)
+        embed.add_field(name="⚡ Усилие картинок", value=effort_disp, inline=True)
         embed.add_field(name="💬 Разбивка", value=sep, inline=True)
         embed.add_field(name="😀 Реакции", value=reactions, inline=True)
         embed.add_field(name="🔎 Веб-поиск", value=websearch, inline=True)
@@ -1013,7 +1023,7 @@ def ds_config_embed(chat_id: int, user_id: int, is_dm: bool = False) -> discord.
                 "`кульш конфиг язык ru|en`\n"
                 "`кульш конфиг тема тёмная|светлая`\n"
                 "`кульш конфиг модель <номер|авто>`\n"
-                "`кульш конфиг усилие низкие|средние|высокие|экстра|макс`\n"
+                "`кульш конфиг усилие_картинок низкие|средние|высокие|экстра|макс`\n"
                 "`кульш конфиг температура <0.0-2.0>`\n"
                 "`кульш конфиг разбивка вкл|выкл`\n"
                 "`кульш конфиг реакции вкл|выкл`\n"
@@ -1030,7 +1040,7 @@ def ds_config_embed(chat_id: int, user_id: int, is_dm: bool = False) -> discord.
         embed.add_field(name="🌐 Language", value=lang_disp, inline=True)
         embed.add_field(name="🌓 Theme", value=theme_disp, inline=True)
         embed.add_field(name="🧠 Model", value=model_display_name(cfg.get("model"), lang), inline=True)
-        embed.add_field(name="⚡ Effort", value=effort_disp, inline=True)
+        embed.add_field(name="⚡ Image effort", value=effort_disp, inline=True)
         embed.add_field(name="💬 Split", value=sep, inline=True)
         embed.add_field(name="😀 Reactions", value=reactions, inline=True)
         embed.add_field(name="🔎 Web search", value=websearch, inline=True)
@@ -1565,7 +1575,7 @@ async def ds_handle_config_param(message: discord.Message, user_id: int, parts: 
         await message.reply("режимы убраны: у кульша всегда один характер и все навыки"
                             if lang == "ru" else
                             "modes are gone: kulsh always keeps one personality and all skills")
-    elif param in ("усилие", "effort"):
+    elif param in ("усилие", "effort", "усилие_картинок", "image_effort"):
         mapping = {
             "низкие": "low", "низкий": "low", "low": "low",
             "средние": "medium", "средний": "medium", "medium": "medium",
@@ -2289,13 +2299,17 @@ async def ds_slash_search(interaction: discord.Interaction, query: str) -> None:
         await interaction.followup.send(tr(lang, "search_off"))
         return
     results = await web_search(query, max_results=6)
-    if not results:
-        await interaction.followup.send(tr(lang, "search_nothing"))
-        return
-    context = format_search_results(results)
-    prompt = (
-        f"Пользователь искал: {query}\n\n{context}\n\nКраткий ответ в стиле Кульша. Без !search, !chart."
-    )
+    if results:
+        context = format_search_results(results)
+        prompt = (
+            f"Пользователь искал: {query}\n\n{context}\n\nОтветь живо и по делу, кратко. Без !search, !chart."
+        )
+    else:
+        prompt = (
+            f"Пользователь искал: {query}. Выдача пустая или поиск не сработал. "
+            f"Ответь сам по-человечески: что знаешь по теме, и если нужны свежие данные — скажи, "
+            f"что сейчас не нашлось, предложи уточнить запрос. Не пиши шаблонами."
+        )
     answer = await ask_ai_async(prompt=prompt, chat_id=chat_id, user_id=user_id, platform="ds")
     full = f"🔎 **{query}**\n\n{answer or ''}"
     await interaction.followup.send(full[:1900])

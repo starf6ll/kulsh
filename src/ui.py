@@ -308,6 +308,14 @@ def effort_text(platform: str, chat_id: int, user_id: int) -> str:
         },
     }.get(lang, {})
     lines = [f"# {tr(lang, 'cfg_effort')}", "", "---", ""]
+    lines.append(
+        "Насколько детально рисовать картинки: и через генератор, и вручную. "
+        "На обычные ответы ИИ это не влияет."
+        if lang == "ru" else
+        "How detailed drawings are: both generated and hand-drawn. "
+        "It does not affect regular AI replies."
+    )
+    lines.append("")
     lines.append(f"**{tr(lang, 'cfg_current')}:** {draw_effort_label(current, lang)}")
     lines.append("")
     for effort in DRAW_EFFORTS:

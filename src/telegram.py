@@ -107,6 +107,7 @@ from src.util import (
     human_uptime,
     markdown_like_to_telegram_html,
     process_ai_response,
+    recent_messages,
     recent_user_message_ids,
     save_user_configs,
     scrub_stray_markers,
@@ -1068,16 +1069,19 @@ async def tg_handle_search(message: types.Message, query: str, chat_id: int, use
         await reply_tg_html(message, tr(lang, "search_need_query"))
         return
     results = await search_with_anim_tg(chat_id, message.message_id, query)
-    if not results:
-        await reply_tg_html(message, tr(lang, "search_nothing"))
-        return
-    last_search_sources[f"tg_{chat_id}"] = results
-    context = format_search_results(results)
-    prompt = (
-        f"Пользователь просит поискать: {query}\n\nНайденные результаты:\n{context}\n\n"
-        f"Ответь сам, как расписать — живо и по делу, можно сводкой или парой фраз. "
-        f"Ссылки в текст вставлять не обязан, они уже у тебя в контексте."
-    )
+    if results:
+        last_search_sources[f"tg_{chat_id}"] = results
+        context = format_search_results(results)
+        prompt = (
+            f"Пользователь просит поискать: {query}\n\nНайденные результаты:\n{context}\n\n"
+            f"Ответь сам, живо и по делу: можно сводкой или парой фраз."
+        )
+    else:
+        prompt = (
+            f"Пользователь просит поискать: {query}. Выдача пустая или поиск не сработал. "
+            f"Ответь сам по-человечески: что знаешь по теме, и если нужны свежие данные — скажи, "
+            f"что сейчас не нашлось, предложи уточнить запрос. Не пиши шаблонами."
+        )
     answer = await ask_ai_async(prompt=prompt, chat_id=chat_id, user_id=user_id, platform="tg")
     await send_formatted(chat_id, answer or tr(lang, "search_nothing"), reply_to=message.message_id)
 
@@ -1409,15 +1413,13 @@ async def search_with_anim_tg(chat_id: int, reply_to: int | None, query: str) ->
             h = _host_of(r.get("url", ""))
             if h and h not in domains:
                 domains.append(h)
-        if not domains:
-            domains = ["wikipedia.org", "duckduckgo.com"]
         for h in domains[:5]:
             emoji = random.choice(SEARCH_ANIM_EMOJIS)
             try:
                 await tg_bot.edit_message_text(f"{emoji} читаю {h}", chat_id, status.message_id)
             except Exception:
                 pass
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.4)
         try:
             await tg_bot.delete_message(chat_id, status.message_id)
         except Exception:
@@ -1505,7 +1507,8 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
             f"Ответь по существу на его запрос: {orig_user_text or 'перескажи главное'}. "
             f"Живо, по-человечески, своими словами, без ссылок и служебных пометок."
         )
-        answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="tg")
+        answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"tg_{chat_id}"),
+                                        chat_id=chat_id, user_id=user_id, platform="tg")
 
     if cfg.get("web_search_enabled", True):
         query, _ = extract_search_marker(answer_raw or "")
@@ -1517,12 +1520,20 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                 follow_prompt = (
                     f"Пользователь спросил: {orig_user_text}\n\n"
                     f"Ты выполнил поиск: {query}\n\nРезультаты:\n{context}\n\n"
-                    f"Ответь на основе результатов, живо и по делу. Можешь использовать утилиты (!separate, !draw и др.). "
-                    f"Ссылки в текст вставлять не обязан — они уже у бота в контексте."
+                    f"Ответь на основе результатов, живо и по делу. Ссылки вставлять не обязан."
                 )
-                answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="tg")
             else:
-                answer_raw = tr(lang, "search_nothing")
+                # Поиск мог не сработать по техническим причинам или ничего не
+                # найти — это НЕ повод отдавать шаблон. Отвечаем сами, честно
+                # говоря, что свежих данных не нашлось.
+                follow_prompt = (
+                    f"Пользователь написал: {orig_user_text}\n\n"
+                    f"Ты хотел поискать в интернете: {query}, но выдача пустая или поиск не сработал. "
+                    f"Ответь сам, по-человечески и коротко: что знаешь по теме, и если нужны свежие данные — "
+                    f"скажи, что сейчас не нашлось, предложи уточнить запрос. Не пиши шаблонами."
+                )
+            answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"tg_{chat_id}"),
+                                            chat_id=chat_id, user_id=user_id, platform="tg")
 
     rm_id: int | None = None
     rm_match = re.search(r'!\s*recall[\s_]*media\s*:?\s*(\d+)', answer_raw or "", re.IGNORECASE)
@@ -1557,7 +1568,8 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                 f"Маленькими буквами. Без маркеров."
             )
             new_answer = await ask_ai_async(
-                prompt=follow_prompt, image_bytes=media_bytes, image_mime="image/jpeg",
+                prompt=follow_prompt, messages=recent_messages(f"tg_{chat_id}"),
+                image_bytes=media_bytes, image_mime="image/jpeg",
                 chat_id=chat_id, user_id=user_id, platform="tg",
             )
             if new_answer and new_answer.strip():
@@ -1581,7 +1593,8 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
             )
         else:
             follow_prompt = "Не удалось получить инфо о группе. Скажи кратко."
-        answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="tg")
+        answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"tg_{chat_id}"),
+                                        chat_id=chat_id, user_id=user_id, platform="tg")
     if ui:
         m_ui = UTILITY_PATTERNS["user_info"].search(answer_raw)
         target_uid = user_id
@@ -1599,7 +1612,8 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
             )
         else:
             follow_prompt = "Не удалось получить инфо о пользователе. Скажи об этом."
-        answer_raw = await ask_ai_async(prompt=follow_prompt, chat_id=chat_id, user_id=user_id, platform="tg")
+        answer_raw = await ask_ai_async(prompt=follow_prompt, messages=recent_messages(f"tg_{chat_id}"),
+                                        chat_id=chat_id, user_id=user_id, platform="tg")
 
     if state.premium_functions_enabled:
         chart_spec, remaining = extract_chart_marker(answer_raw or "")
@@ -1899,9 +1913,12 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                                           user_id, query, outgoing)
                 report = None
                 if not result.get("ok") or not clean_segments:
-                    report = await agent.describe_tell("tg", chat_id, user_id, result)
+                    report = await agent.describe_tell("tg", chat_id, user_id, result,
+                                                       user_text=orig_user_text)
             except ValueError:
-                report = "не понял, кому и что отправить"
+                report = await agent.describe_tell("tg", chat_id, user_id,
+                                                   {"ok": False, "reason": "empty"},
+                                                   user_text=orig_user_text)
             if report:
                 agent_reports.append(report)
         elif action.startswith("notify_owner:"):

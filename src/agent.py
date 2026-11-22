@@ -403,22 +403,28 @@ async def notify_owner(text: str, *, unblock: tuple[str, int] | None = None,
         logger.warning(f"agent owner DS alert: {exc}")
 
 
-async def describe_tell(platform: str, chat_id: int, user_id: int, result: dict[str, Any]) -> str:
+async def describe_tell(platform: str, chat_id: int, user_id: int, result: dict[str, Any],
+                        user_text: str = "") -> str:
     """Let the model word the outcome of a tell action in the bot's own voice."""
     from src.ai import ask_ai_async
+    from src.util import recent_messages
     facts = json.dumps(result, ensure_ascii=False)
+    said = f"Пользователь написал: {user_text}".strip() if user_text else ""
     prompt = (
-        "Ты только что выполнил просьбу передать сообщение. Результат действия "
+        (f"{said}\n\n" if said else "")
+        + "Ты только что выполнил просьбу передать сообщение. Результат действия "
         f"(JSON): {facts}. Коротко, своими словами, в своём стиле сообщи пользователю, что вышло. "
         "Если ok=false — объясни причину по-человечески: если reason=not_found — скажи, что не нашёл такой чат, "
         "и попроси точное название; если reason=ambiguous — попроси уточнить, какой из вариантов; если "
         "reason=cross_chat_disabled — скажи, что в этом чате выключен приём межчатовых сообщений, и предложи "
         "включить переключатель «Межчатовые сообщения»; если reason=send_failed или dm_failed — скажи, что "
-        "не удалось отправить. "
-        "Не пиши технических терминов и не упоминай JSON."
+        "не удалось отправить; если reason=empty — просто спроси, кому и что передать. "
+        "Обычный живой ответ, 1-2 фразы. Не пиши технических терминов, не упоминай JSON, "
+        "не объясняй устройство бота и не показывай формат команды."
     )
     try:
-        text = await ask_ai_async(prompt=prompt, context_type="default",
+        text = await ask_ai_async(prompt=prompt, messages=recent_messages(f"{platform}_{chat_id}", 6),
+                                  context_type="default",
                                   chat_id=chat_id, user_id=user_id, platform=platform)
     except Exception as exc:
         logger.warning(f"agent describe_tell: {exc}")

@@ -521,6 +521,87 @@ class NewFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("градиент", text)
         self.assertNotIn("вектор", text)
         self.assertIn("детализац", text)
+        # Должно быть явно сказано, что это про картинки, а не про ответы ИИ.
+        self.assertIn("картин", text)
+        self.assertIn("ответ", text)
+
+    def test_effort_label_mentions_images(self):
+        from src import util
+        label = util.tr("ru", "cfg_effort")
+        self.assertIn("картин", label.casefold())
+        self.assertIn("image", util.tr("en", "cfg_effort").casefold())
+
+    def test_bare_tell_is_not_a_real_send(self):
+        from src import util
+        for text in ("!tell", "!tell\nкого и что написать? формат такой: `!tell <имя> :: <текст>`",
+                     "!tell имя :: текст", "!tell chat :: hello"):
+            _cleaned, actions = util.extract_agent_actions(text)
+            self.assertEqual([a for a in actions if a.startswith("tell:")], [],
+                             msg=f"должно быть отброшено: {text!r}")
+        _cleaned, actions = util.extract_agent_actions("!tell Рекми :: го в доту")
+        self.assertEqual(len(actions), 1)
+
+    def test_utility_format_hints_are_scrubbed(self):
+        from src import util
+        out = util.scrub_stray_markers(
+            "кого и что написать? формат такой: `!tell <имя> :: <текст>`"
+        )
+        self.assertNotIn("формат такой", out)
+        self.assertNotIn("!tell", out)
+        self.assertIn("написать", out)
+        self.assertEqual(util.scrub_stray_markers("запусти `print(1)` и всё"),
+                         "запусти `print(1)` и всё")
+
+    def test_short_message_keeps_prompt_compact(self):
+        from src import ai
+        self.assertTrue(ai._is_compact_chat("хох", None, "default", None, None))
+        self.assertTrue(ai._is_compact_chat("мяу", None, "default", None, None))
+        self.assertFalse(ai._is_compact_chat("!tell", None, "default", None, None))
+        self.assertFalse(ai._is_compact_chat("поищи погоду в москве", None, "default", None, None))
+
+    def test_recent_history_is_attached_to_followups(self):
+        from src import ai
+        from src import util
+
+        util.add_user_memory("tg_-908", "TG", "Фоллз", "lolfall", 1, "!tell", message_id=11)
+        util.add_bot_memory("tg_-908", "кого и что написать?")
+        captured: list[list[dict]] = []
+
+        async def fake_chat(provider, url, api_key, model_name, messages, temp, on_delta=None):
+            captured.append(messages)
+            return "не нашёл такой чат", None
+
+        async def run() -> None:
+            with patch.object(ai, "_pick_auto_models", AsyncMock(return_value=["deepseek-v4.1-flash"])), \
+                    patch.object(ai, "_ask_openai_chat", fake_chat):
+                await ai.ask_ai_async(prompt="что там", chat_id=-908, user_id=1, platform="tg")
+
+        import asyncio
+        asyncio.run(run())
+        joined = " ".join(str(m.get("content")) for m in captured[0])
+        self.assertIn("!tell", joined)
+        self.assertIn("кого и что написать?", joined)
+
+    def test_tell_failure_followup_gets_context(self):
+        from src import agent
+        captured: list[str] = []
+
+        async def fake_ask(**kwargs):
+            captured.append(str(kwargs.get("prompt") or ""))
+            return "нет такого чата, мб название не то?"
+
+        async def run() -> str:
+            with patch("src.ai.ask_ai_async", fake_ask):
+                return await agent.describe_tell(
+                    "tg", -909, 1, {"ok": False, "reason": "not_found"},
+                    user_text="передай рекми что я занят",
+                )
+
+        import asyncio
+        out = asyncio.run(run())
+        self.assertEqual(out, "нет такого чата, мб название не то?")
+        self.assertIn("передай рекми", captured[0])
+        self.assertNotIn("!tell <", captured[0])
 
     def test_streaming_and_split_are_exclusive(self):
         from src import util
@@ -544,6 +625,8 @@ class NewFeatureTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(actions[0].kind, "write")
         self.assertEqual(cleaned.strip(), "")
+        for name in workspace.list_files("tg", -904):
+            workspace.delete_path("tg", -904, name)
         workspace.save_upload("tg", -904, "photo.jpg", b"\x89PNGdata", "image/jpeg",
                               file_id="FILEID123", message_id=7)
         base = workspace.workspace_dir("tg", -904)

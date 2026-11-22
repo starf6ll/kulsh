@@ -32,7 +32,7 @@ TEXTS: dict[str, tuple[str, str]] = {
     "cfg_back":                ("🔙 Назад", "🔙 Back"),
     "cfg_back_slash":          ("🔙 Назад", "🔙 Back"),
     "cfg_image_model":         ("🖼️ Модель изображений", "🖼️ Image model"),
-    "cfg_effort":              ("⚡ Усилие", "⚡ Effort"),
+    "cfg_effort":              ("⚡ Усилие картинок", "⚡ Image effort"),
     "cfg_effort_low":          ("Низкие", "Low"),
     "cfg_effort_medium":       ("Средние", "Medium"),
     "cfg_auto":                ("🎲 Авто", "🎲 Auto"),

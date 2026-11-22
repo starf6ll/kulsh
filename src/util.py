@@ -922,6 +922,22 @@ def get_chat_memory(chat_id: str) -> deque[dict[str, Any]]:
     return chat_memories[chat_id]
 
 
+def recent_messages(chat_id: str, limit: int = 6) -> list[dict[str, Any]]:
+    """Последние сообщения чата как history-messages для follow-up запросов.
+
+    Любой повторный запрос после утилиты (поиск не сработал, !tell не нашёл
+    чат, файл не открылся и т.п.) должен видеть хотя бы последние реплики,
+    иначе модель отвечает шаблонно, будто диалога не было.
+    """
+    try:
+        mem = chat_memories.get(chat_id)
+        if not mem:
+            return []
+        return memory_to_messages(deque(list(mem)[-max(2, limit):]))
+    except Exception:
+        return []
+
+
 def add_user_memory(
     chat_id: str,
     platform: str,
@@ -1134,6 +1150,8 @@ STRAY_EXTRA_PATTERNS = (
     re.compile(r'!\s*image\b', re.IGNORECASE),
     re.compile(r'!\s*draw\b', re.IGNORECASE),
     re.compile(r'!\s*term\b[^\n]*', re.IGNORECASE),
+    # Голый !tell без корректного адресата — это не отправка, а мусор от модели.
+    re.compile(r'!\s*tell\b[^\n]*', re.IGNORECASE),
     re.compile(r'!\s*(?:read_page|page|site|читай)\b[^\n]*', re.IGNORECASE),
     re.compile(r'!\s*(?:files|ls|workspace)\b', re.IGNORECASE),
     re.compile(r'!\s*(?:read|cat|write|append|replace|send|sendfile|unpack|pack|run|save|recall_file)\b[^\n]*', re.IGNORECASE),
@@ -1217,6 +1235,37 @@ def wants_drawing(text: str, has_draw_context: bool = False) -> bool:
 
 _TELL_START = re.compile(r'!tell\b', re.IGNORECASE)
 
+# Плейсхолдеры, которые модель пишет, когда просто объясняет утилиту вместо
+# реальной отправки. Такие «цели» не должны считаться настоящим !tell.
+_TELL_PLACEHOLDERS = {
+    "имя", "название", "чат", "канал", "кому", "кого", "кто", "человек", "ник",
+    "пользователь", "получатель", "цель", "куда", "текст", "сообщение",
+    "name", "chat", "channel", "target", "user", "username", "recipient",
+    "who", "whom", "someone", "somebody", "xxx", "xxx:", "your_name", "name_here",
+}
+
+
+def _plausible_tell_target(target: str) -> bool:
+    """Похоже ли это на реальное имя чата, а не на кусок объяснения."""
+    value = (target or "").strip().strip("\"'`«»“”")
+    if not value or len(value) > 100:
+        return False
+    # Цель — одна строка: перенос строки значит, что это проза, а не адресат.
+    if "\n" in value or "\r" in value:
+        return False
+    if any(ch in value for ch in "?!;<>{}[]|"):
+        return False
+    # Вопросы вида «кого и что написать?» — объяснение, а не отправка.
+    if value.casefold() in _TELL_PLACEHOLDERS:
+        return False
+    if value.casefold().strip(":") in _TELL_PLACEHOLDERS:
+        return False
+    # Больше 3 слов — это уже фраза, а не имя.
+    if len(value.split()) > 3:
+        return False
+    return True
+
+
 
 def _skip_spaces(text: str, pos: int) -> int:
     while pos < len(text) and text[pos] in " \t\r\n":
@@ -1260,13 +1309,26 @@ def _json_block_end(text: str, pos: int) -> int:
 
 
 def _tell_separator(text: str, start: int) -> tuple[int, int]:
-    """Позиция разделителя :: или : после цели, с учётом префикса tg:/ds:."""
+    """Позиция разделителя :: или : после цели, с учётом префикса tg:/ds:.
+
+    Смотрим только первую строку (плюс один перенос, если модель завернула
+    адресата). Иначе двоеточие из следующего предложения или из объяснения
+    утилиты превращает текст в «отправку».
+    """
     start = _skip_spaces(text, start)
+    newline = text.find("\n", start)
+    limit = len(text)
+    if newline != -1:
+        # максимум одна пустая/перенесённая строка
+        second = text.find("\n", newline + 1)
+        limit = second if second != -1 else len(text)
+        if second != -1 and not text[newline + 1:second].strip():
+            limit = newline  # пустая строка — точно конец адресата
     prefix_end = start
     if text[start:start + 3].lower() in ("tg:", "ds:"):
         prefix_end = start + 3
-    double = text.find("::", prefix_end)
-    single = text.find(":", prefix_end)
+    double = text.find("::", prefix_end, limit)
+    single = text.find(":", prefix_end, limit)
     if single == -1:
         return -1, 0
     if double == single:
@@ -1291,8 +1353,8 @@ def _extract_tells(text: str) -> tuple[str, list[str]]:
             pos = match.end()
             continue
         target = text[match.end():sep_pos].strip().strip("\"'")
-        if not target:
-            pos = sep_pos + sep_len
+        if not target or not _plausible_tell_target(target):
+            pos = match.end()
             continue
         payload_start = sep_pos + sep_len
         newline = text.find("\n", payload_start)
@@ -1588,6 +1650,10 @@ def scrub_stray_markers(text: str) -> str:
         text = pat.sub(' ', text)
     text = re.sub(r'!\s*(?=[а-яёА-ЯЁ])', '', text)
     text = re.sub(r'!\s*(?:react|реакция|why|separate|sep[ae]rate)\b\s*:?', ' ', text, flags=re.IGNORECASE)
+    # Модель иногда всё-таки начинает объяснять формат утилиты. Такие хвосты
+    # («формат такой: !tell <имя> :: <текст>») пользователю видеть незачем.
+    text = re.sub(r'(?is)\bформат\s+(?:такой|такая|команды)[:：].*?(?=\n\n|$)', ' ', text)
+    text = re.sub(r'`[^`\n]{0,80}!{1,2}\s*[a-z_]+[^`\n]{0,80}`', ' ', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
     text = re.sub(r'[ \t]+([,.!?;:])(?=[ \t\n]|$)', r'\1', text)
     text = re.sub(r'[ \t]+\n', '\n', text)

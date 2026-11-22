@@ -272,16 +272,21 @@ async def on_message(message: discord.Message) -> None:
             await message.reply(tr(lang, "search_off"))
             return
         results = await search_with_anim_ds(message, m.group(1).strip())
-        if not results:
-            await message.reply(tr(lang, "search_nothing"))
-            return
-        last_search_sources[f"ds_{chat_id}"] = results
-        context = format_search_results(results)
-        prompt = (
-            f"Пользователь просит поискать: {m.group(1).strip()}\n\nРезультаты:\n{context}\n\n"
-            f"Ответь сам, живо и по делу. Ссылки вставлять не обязан, они у тебя в контексте."
-        )
-        answer = await ask_ai_async(prompt=prompt, chat_id=chat_id, user_id=user_id, platform="ds")
+        if results:
+            last_search_sources[f"ds_{chat_id}"] = results
+            context = format_search_results(results)
+            prompt = (
+                f"Пользователь просит поискать: {m.group(1).strip()}\n\nРезультаты:\n{context}\n\n"
+                f"Ответь сам, живо и по делу. Ссылки вставлять не обязан, они у тебя в контексте."
+            )
+        else:
+            prompt = (
+                f"Пользователь просит поискать: {m.group(1).strip()}. Выдача пустая или поиск не сработал. "
+                f"Ответь сам по-человечески: что знаешь по теме, и если нужны свежие данные — скажи, "
+                f"что сейчас не нашлось, предложи уточнить запрос. Не пиши шаблонами."
+            )
+        answer = await ask_ai_async(prompt=prompt, messages=memory_to_messages(get_chat_memory(f"ds_{chat_id}")),
+                                    chat_id=chat_id, user_id=user_id, platform="ds")
         segments, _markers = process_ai_response(
             answer or tr(lang, "search_nothing"),
             separate_enabled=cfg.get("separate_enabled", True),
