@@ -60,8 +60,10 @@ def enabled() -> bool:
 
 def _request(path: str, body: Any) -> Any:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    # Upstash REST отвечает 400 на POST без завершающего «/» на корне.
+    target = CLOUD_URL + path if path else CLOUD_URL + "/"
     req = urllib.request.Request(
-        CLOUD_URL + path,
+        target,
         data=data,
         method="POST",
         headers={
