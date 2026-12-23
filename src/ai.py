@@ -1748,34 +1748,41 @@ async def web_search_bing(query: str, max_results: int = 6) -> list[SearchHit]:
         "Accept-Language": "ru,en;q=0.8",
         "Accept": "application/rss+xml,application/xml,text/xml,*/*",
     }
+    out: list[SearchHit] = []
+    first = 1
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get(
-                "https://www.bing.com/search",
-                params={"q": query, "format": "rss", "setlang": "ru", "cc": "ru"},
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                if resp.status != 200:
-                    logger.debug(f"bing search: HTTP {resp.status}")
-                    return []
-                page = await resp.text()
+            while len(out) < max_results and first <= 21:
+                async with session.get(
+                    "https://www.bing.com/search",
+                    params={"q": query, "format": "rss", "setlang": "ru", "cc": "ru",
+                            "first": str(first), "count": "10"},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status != 200:
+                        logger.debug(f"bing search: HTTP {resp.status}")
+                        break
+                    page = await resp.text()
+                page_out = 0
+                for item in _BING_RSS_RE.findall(page):
+                    title_m = re.search(r"<title>(.*?)</title>", item, re.DOTALL)
+                    link_m = re.search(r"<link>(.*?)</link>", item, re.DOTALL)
+                    desc_m = re.search(r"<description>(.*?)</description>", item, re.DOTALL)
+                    if not title_m or not link_m:
+                        continue
+                    hit = _hit(title_m.group(1), html.unescape(link_m.group(1).strip()),
+                               desc_m.group(1) if desc_m else "")
+                    if hit["url"] and hit["title"]:
+                        out.append(hit)
+                        page_out += 1
+                    if len(out) >= max_results:
+                        break
+                if page_out == 0:
+                    break
+                first += 10
     except Exception as e:
         logger.debug(f"bing search err: {e}")
-        return []
-    out: list[SearchHit] = []
-    for item in _BING_RSS_RE.findall(page):
-        title_m = re.search(r"<title>(.*?)</title>", item, re.DOTALL)
-        link_m = re.search(r"<link>(.*?)</link>", item, re.DOTALL)
-        desc_m = re.search(r"<description>(.*?)</description>", item, re.DOTALL)
-        if not title_m or not link_m:
-            continue
-        hit = _hit(title_m.group(1), html.unescape(link_m.group(1).strip()),
-                    desc_m.group(1) if desc_m else "")
-        if hit["url"] and hit["title"]:
-            out.append(hit)
-        if len(out) >= max_results:
-            break
-    return out
+    return out[:max_results]
 
 
 def ddg_unwrap(url: str) -> str:
@@ -1798,37 +1805,53 @@ def strip_tags(text: str) -> str:
 
 
 async def web_search_wikipedia(query: str, max_results: int = 3) -> list[SearchHit]:
-    try:
-        params: dict[str, str | int] = {
-            "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "format": "json",
-            "srlimit": max_results,
-        }
-        headers = {"User-Agent": USER_AGENT}
-        async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get("https://ru.wikipedia.org/w/api.php",
-                                   params=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status != 200:
-                    return []
-                data = json_dict(await resp.json())
-        out: list[SearchHit] = []
-        query_obj = json_dict(data.get("query"))
-        search_items = query_obj.get("search", [])
-        if not isinstance(search_items, list):
-            search_items = []
-        items = cast(list[object], search_items)
-        for item in items[:max_results]:
-            item_d = json_dict(item)
-            title = json_str(item_d.get("title"))
-            snippet = strip_tags(json_str(item_d.get("snippet")))
-            url = "https://ru.wikipedia.org/wiki/" + quote_plus(title.replace(" ", "_"))
-            out.append({"title": title, "url": url, "snippet": snippet})
-        return out
-    except Exception as e:
-        logger.debug(f"wiki search err: {e}")
-        return []
+    headers = {"User-Agent": USER_AGENT}
+    out: list[SearchHit] = []
+
+    async def one(lang: str, limit: int) -> list[SearchHit]:
+        try:
+            params: dict[str, str | int] = {
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "format": "json",
+                "srlimit": limit,
+            }
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get(f"https://{lang}.wikipedia.org/w/api.php",
+                                       params=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        return []
+                    data = json_dict(await resp.json())
+            found: list[SearchHit] = []
+            query_obj = json_dict(data.get("query"))
+            search_items = query_obj.get("search", [])
+            if not isinstance(search_items, list):
+                search_items = []
+            items = cast(list[object], search_items)
+            for item in items[:limit]:
+                item_d = json_dict(item)
+                title = json_str(item_d.get("title"))
+                snippet = strip_tags(json_str(item_d.get("snippet")))
+                url = f"https://{lang}.wikipedia.org/wiki/" + quote_plus(title.replace(" ", "_"))
+                found.append({"title": title, "url": url, "snippet": snippet})
+            return found
+        except Exception as e:
+            logger.debug(f"wiki search {lang} err: {e}")
+            return []
+
+    # Берём и русскую, и английскую вики — для русских запросов это дубль,
+    # но для англоязычных/имён собственных en даёт нормальные результаты.
+    ru, en = await asyncio.gather(one("ru", max_results), one("en", max_results))
+    seen: set[str] = set()
+    for chunk in (en, ru):
+        for r in chunk:
+            if r["url"] not in seen:
+                seen.add(r["url"])
+                out.append(r)
+            if len(out) >= max_results:
+                return out[:max_results]
+    return out[:max_results]
 
 
 _SEARCH_STOP = {
