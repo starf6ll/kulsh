@@ -38,6 +38,10 @@ from src.util import logger, CLOUD_MIGRATED_FILE
 
 CLOUD_URL = (os.getenv("KV_REST_API_URL") or os.getenv("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
 CLOUD_TOKEN = os.getenv("KV_REST_API_TOKEN") or os.getenv("UPSTASH_REDIS_REST_TOKEN") or ""
+# Локальный Redis на VPS (redis://127.0.0.1:6379/0). Если задан — используется
+# вместо Upstash REST и не зависит от внешнего лимита запросов.
+REDIS_URL = (os.getenv("REDIS_URL") or os.getenv("LOCAL_REDIS_URL") or "").strip()
+_redis_client: Any = None
 
 _READ_TTL = 4.0
 _cache: dict[str, tuple[Any, float]] = {}
@@ -55,7 +59,17 @@ PROMO_SET = "kulsh:promos"
 
 
 def enabled() -> bool:
-    return bool(CLOUD_URL and CLOUD_TOKEN)
+    return bool(REDIS_URL or (CLOUD_URL and CLOUD_TOKEN))
+
+
+def _get_redis() -> Any:
+    global _redis_client
+    if _redis_client is None:
+        import redis
+        _redis_client = redis.Redis.from_url(
+            REDIS_URL, decode_responses=True, socket_timeout=5, socket_connect_timeout=5,
+        )
+    return _redis_client
 
 
 def _request(path: str, body: Any) -> Any:
@@ -82,6 +96,19 @@ def _cmd(*args: Any) -> Any:
         return None
     if time.time() < _breaker_until:
         return None
+    if REDIS_URL:
+        try:
+            out = _get_redis().execute_command(*args)
+            _fail_streak = 0
+            return out
+        except Exception as e:
+            _fail_streak += 1
+            if _fail_streak >= 3:
+                _breaker_until = time.time() + 60
+                logger.warning(f"local redis недоступен, пауза 60 с ({e})")
+            else:
+                logger.warning(f"local redis {args[0]}: {e}")
+            return None
     try:
         out = _request("", list(args))
         _fail_streak = 0
@@ -107,6 +134,20 @@ def _pipeline(cmds: list[list[Any]]) -> list[Any]:
         return []
     if time.time() < _breaker_until:
         return []
+    if REDIS_URL:
+        try:
+            pipe = _get_redis().pipeline(transaction=False)
+            for cmd in cmds:
+                pipe.execute_command(*cmd)
+            out = list(pipe.execute())
+            _fail_streak = 0
+            return out
+        except Exception as e:
+            _fail_streak += 1
+            if _fail_streak >= 3:
+                _breaker_until = time.time() + 60
+            logger.warning(f"local redis pipeline: {e}")
+            return []
     try:
         out = _request("/pipeline", cmds)
         _fail_streak = 0

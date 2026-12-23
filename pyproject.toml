@@ -5,6 +5,7 @@ description = "Kulsh GPT - Multifunctional AI bot for Telegram and Discord"
 requires-python = ">=3.14"
 dependencies = [
     "aiohttp>=3.9.0",
+    "redis>=5.0.0",
     "python-dotenv>=1.0.0",
     "pyTelegramBotAPI>=4.15.0",
     "discord.py>=2.4.0",
