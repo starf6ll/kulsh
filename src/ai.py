@@ -47,7 +47,12 @@ from src.util import (
     NO_VISION_MODELS,
 )
 from src.billing import charge_balance, get_balance, has_balance_for_paid
-from src.image_gen import IMAGE_WEEKLY_LIMIT, image_remaining
+from src.image_gen import (
+    IMAGE_DAILY_LIMIT,
+    IMAGE_MODELS,
+    image_remaining,
+    normalize_image_choice,
+)
 
 # ============================================================
 # SYSTEM PROMPT
@@ -60,6 +65,17 @@ IMAGE_SKILL_TEMPLATE = (
     "\"edit\": true и опиши изменения; референсы из сообщения уйдут сами. Текст до блока — отдельными "
     "сообщениями, сразу после — подпись к картинке, дальше — после !separate. Маркер не виден. "
     "Модель и провайдера не называй.\n"
+)
+
+VIDEO_SKILL = (
+    "• !video — сгенерировать видео. Формат: !video\\n```json\\n"
+    "{\"prompt\":\"что происходит в видео\",\"seconds\":5,\"aspect_ratio\":\"16:9\",\"input_image\":false}"
+    "\\n```\n"
+    "  seconds: 5 или 10 (у Grok 6 или 10); aspect_ratio: 16:9 или 9:16. input_image: true — "
+    "приложить картинку из сообщения или реплая как первый кадр (поддерживает Grok). "
+    "Модель берётся из настроек пользователя, не указывай её без просьбы. "
+    "Текст до блока — отдельными сообщениями, сразу после — подпись к видео, дальше — после !separate. "
+    "Видео — только через !video, не описывай его словами. Если просят ролик/анимацию — это !video.\n"
 )
 
 DRAW_SKILL = (
@@ -232,6 +248,8 @@ def _is_compact_chat(prompt: str | None, messages: list[dict[str, Any]] | None,
         return False
     if re.search(r'(?i)\b(диаграмм\w*|график\w*|chart|инфографик\w*)\b', low):
         return False
+    if re.search(r'(?i)\b(видео\w*|видеоролик\w*|ролик\w*|клип\w*|анимац\w*|animate\w*|video\w*)\b', low):
+        return False
     if re.search(r'(?i)\b(реакци\w*|react)\b', low):
         return False
     if re.search(r'(?i)\bответ\w*\s+(?:на|это)\b', low):
@@ -391,18 +409,19 @@ def build_system_prompt(platform: str, chat_id: int, user_id: int,
     if cfg.get("drawing_enabled", True):
         left = image_remaining(platform, user_id)
         balance = get_balance(platform, user_id) if user_id else 0.0
-        selected = cfg.get("image_model", "auto")
-        can_paid = balance >= (4.0 if selected == "sunburst" else 3.0)
+        selected = normalize_image_choice(cfg.get("image_model", "auto"))
+        can_paid = any(balance + 1e-9 >= float(meta.get("rub") or 0.0)
+                       for meta in IMAGE_MODELS.values())
         if selected == "paint":
             status = "Бесплатный Kulsh (SVG)."
             choice = "Любую картинку рисуй через !draw."
         elif left > 0 or can_paid:
-            status = (f"Осталось {left} из {IMAGE_WEEKLY_LIMIT} бесплатных Flare в неделю; "
+            status = (f"Осталось {left} из {IMAGE_DAILY_LIMIT} бесплатных картинок на сегодня (Flare); "
                       f"баланс {balance:.2f} ₽.")
-            choice = ("Картинки — через !image (сам выберет Flare/платный/Kulsh (SVG)); если просят "
-                      "вручную — !draw.")
+            choice = ("Картинки — через !image (сам выберет бесплатную Flare, выбранную модель или "
+                      "Kulsh (SVG)); если просят вручную — !draw.")
         else:
-            status = "Бесплатные генерации кончились, денег на балансе мало."
+            status = "Бесплатные генерации на сегодня кончились, денег на балансе мало."
             choice = "!image не используй: картинки только через бесплатный !draw."
         util_lines.append(IMAGE_SKILL_TEMPLATE.format(status=status, choice=choice))
         util_lines.append(DRAW_SKILL)
@@ -419,6 +438,7 @@ def build_system_prompt(platform: str, chat_id: int, user_id: int,
             "ВРУЧНУЮ/SVG/КОДОМ — это ВСЕГДА !draw, а не !image; правило сильнее любого другого и "
             "действует внутри !tell.\n"
         )
+    util_lines.append(VIDEO_SKILL)
     util_lines.extend([
         "• ФАЙЛЫ. Всё присланное лежит в рабочей папке чата: !files — список; !read <путь> [строки]; "
         "!write <путь> + ```-блок — создать/перезаписать; !append — дописать; "
@@ -436,6 +456,7 @@ def build_system_prompt(platform: str, chat_id: int, user_id: int,
             "• !separate — разбить ответ на несколько сообщений.\n"
             "• !react:<эмодзи> — реакция вместо/вместе с ответом.\n"
             "• !image — сгенерировать/перерисовать картинку; !draw — нарисовать вручную кодом.\n"
+            "• !video — сгенерировать видео (JSON: prompt, seconds, aspect_ratio, input_image).\n"
             "• !search <запрос> — свежие факты из интернета; !read_page <ссылка> — прочитать страницу.\n"
             "• !tell <имя чата или ник> :: <текст> — написать человеку в личку или в другой чат; "
             "префикс tg: или ds: для другого мессенджера.\n"

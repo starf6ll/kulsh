@@ -43,6 +43,14 @@ from src.billing import (
     topup_code,
 )
 from src.charts import extract_chart_marker, render_infographic
+from src.video_gen import (
+    VIDEO_MODEL_CHOICES,
+    VIDEO_MODEL_HINTS,
+    extract_video_parts,
+    video_aspect_options,
+    video_duration_options,
+    video_model_label,
+)
 from src import cloud, promo, agent
 from src.draw import process_drawing
 from src.image_gen import (
@@ -52,8 +60,9 @@ from src.image_gen import (
     dedupe_refs,
     extract_image_parts,
     generate_image,
-    image_remaining,
     image_model_label,
+    image_remaining,
+    image_extension,
     random_progress_phrase,
     recent_generated_images,
     remember_generated_image,
@@ -395,6 +404,88 @@ async def fetch_media_by_id_ds(chat_id: int, message_id: int) -> tuple[bytes | N
     return None, ""
 
 
+_VIDEO_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_video_ds(message: discord.Message, chat_id: int, user_id: int,
+                       spec: dict[str, Any], refs: list[bytes], after_text: str,
+                       cfg: Any, lang: str) -> None:
+    task = asyncio.create_task(
+        _run_video_ds(message, chat_id, user_id, spec, refs, after_text, cfg, lang)
+    )
+    _VIDEO_TASKS.add(task)
+    task.add_done_callback(_VIDEO_TASKS.discard)
+
+
+async def _run_video_ds(message: discord.Message, chat_id: int, user_id: int,
+                        spec: dict[str, Any], refs: list[bytes], after_text: str,
+                        cfg: Any, lang: str) -> None:
+    """Фоновая генерация видео в Discord: статус, прогресс, отправка."""
+    from src import video_gen
+    phrase = "генерирую видео..."
+    status: discord.Message | None = None
+    try:
+        status = await message.reply(f"🎬 {phrase} | 0%")
+    except Exception:
+        status = None
+
+    async def _progress(pct: int) -> None:
+        if status is None:
+            return
+        try:
+            await status.edit(content=f"🎬 {phrase} | {pct}%")
+        except Exception:
+            pass
+
+    try:
+        defaults = {
+            "video_seconds": cfg.get("video_seconds", 5),
+            "video_aspect": cfg.get("video_aspect", "16:9"),
+        }
+        data = await video_gen.generate_for_user(
+            "ds", user_id, str(cfg.get("video_model") or "auto"), spec, refs,
+            defaults=defaults, progress_cb=_progress,
+        )
+    except Exception as e:
+        logger.error(f"ds video gen: {e}")
+        text = tr(lang, "video_no_balance") if "insufficient" in str(e) else tr(lang, "video_gen_fail")
+        try:
+            await message.reply(text)
+        except Exception:
+            pass
+        data = None
+    finally:
+        if status is not None:
+            try:
+                await status.delete()
+            except Exception:
+                pass
+    if not data:
+        return
+    segments, _ = process_ai_response(after_text or "", separate_enabled=cfg.get("separate_enabled", True))
+    caption = ""
+    if segments:
+        caption = scrub_stray_markers(segments[0])
+        if cfg.get("communication_mode", "kent") == "kent":
+            caption = strip_chat_emojis(caption)
+            caption = strip_chat_punctuation(caption)
+        caption = caption[:1990].strip()
+    try:
+        await message.reply(
+            file=discord.File(fp=io.BytesIO(data), filename="video.mp4"),
+            content=caption or None,
+        )
+        add_bot_memory(f"ds_{chat_id}", "[сгенерировал видео]" + (f" {caption}" if caption else ""))
+    except Exception as e:
+        logger.error(f"ds video send: {e}")
+        return
+    for seg in segments[1:]:
+        try:
+            await message.channel.send(seg)
+        except Exception:
+            pass
+
+
 async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: int,
                               answer_raw: str, user_text: str | None = None,
                               user_images: list[bytes] | None = None) -> None:
@@ -612,6 +703,24 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                 logger.debug(f"ds early send: {e}")
             add_bot_memory(f"ds_{chat_id}", seg)
 
+    video_scheduled = False
+    video_spec, video_before, video_after = extract_video_parts(answer_raw or "")
+    if video_spec is not None:
+        video_scheduled = True
+        await _send_early(video_before)
+        answer_raw = ""
+        use_image = bool(video_spec.get("edit") or video_spec.get("input_image"))
+        refs: list[bytes] = list(user_images or []) if use_image else []
+        if use_image:
+            try:
+                last_bytes, last_kind, _last_vid = await fetch_last_media_ds(chat_id)
+                if last_bytes and last_kind in ("photo", "video", "animation"):
+                    refs.append(last_bytes)
+            except Exception as e:
+                logger.warning(f"ds video ref: {e}")
+        refs = dedupe_refs(refs, 1) if refs else []
+        _schedule_video_ds(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang)
+
     if cfg.get("drawing_enabled", True):
         image_spec, image_before, image_after = extract_image_parts(answer_raw or "")
         if image_spec is not None:
@@ -629,7 +738,7 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
             refs = dedupe_refs(refs, 4)
             from src.image_gen import generate_for_user, image_can_generate
             image_choice = cfg.get("image_model", "auto")
-            if image_can_generate("ds", user_id, image_choice):
+            if image_can_generate("ds", user_id, image_choice, has_refs=bool(refs)):
                 phrase = random_progress_phrase()
                 status = None
 
@@ -722,7 +831,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
 
             image_choice = cfg.get("image_model", "auto")
             png_bytes = None
-            if image_choice != "paint" and image_can_generate("ds", user_id, image_choice):
+            if image_choice != "paint" and image_can_generate("ds", user_id, image_choice,
+                                                              has_refs=bool(reference)):
                 spec = {"prompt": orig_user_text or "красивая картинка", "size": "1024x1024"}
                 try:
                     png_bytes = await generate_for_user(
@@ -941,7 +1051,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
             caption = caption[:1990]
         try:
             draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
-            sent_photo = await message.reply(file=discord.File(fp=draw_png, filename="drawing.png"), content=caption or None)
+            ext = image_extension(draw_bytes) if draw_bytes else ".png"
+            sent_photo = await message.reply(file=discord.File(fp=draw_png, filename=f"drawing{ext}"), content=caption or None)
             sent_flag[0] = True
             add_bot_memory(f"ds_{chat_id}", "[нарисовал картинку]" + (f" {caption}" if caption else ""))
             if draw_generated and draw_bytes:
@@ -951,7 +1062,7 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         for j, seg in enumerate(after_segments[1:], start=1):
             await _send_seg(seg, j)
 
-    if not sent_flag[0]:
+    if not sent_flag[0] and not video_scheduled:
         logger.error(
             f"❌ Ответ сформирован, но НЕ отправлен (channel={chat_id}, "
             f"segments={len(all_segments)}). Проверь права бота: Send Messages / Embed Links / "
@@ -1009,6 +1120,8 @@ def ds_config_embed(chat_id: int, user_id: int, is_dm: bool = False) -> discord.
         embed.add_field(name="😀 Реакции", value=reactions, inline=True)
         embed.add_field(name="🔎 Веб-поиск", value=websearch, inline=True)
         embed.add_field(name="✏️ Рисование", value=drawing, inline=True)
+        embed.add_field(name="🖼️ Картинки", value=image_model_label(cfg.get("image_model", "auto"), lang), inline=True)
+        embed.add_field(name="🎬 Видео", value=f"{video_model_label(cfg.get('video_model', 'auto'), lang)} · {cfg.get('video_seconds', 5)} {tr(lang, 'cfg_video_seconds_suffix')} · {cfg.get('video_aspect', '16:9')}", inline=True)
         embed.add_field(name="🎭 Стикеры/гифки", value=stickers, inline=True)
         embed.add_field(name="🗣 Автоответ", value=autoreply, inline=True)
         if not is_dm:
@@ -1045,6 +1158,8 @@ def ds_config_embed(chat_id: int, user_id: int, is_dm: bool = False) -> discord.
         embed.add_field(name="😀 Reactions", value=reactions, inline=True)
         embed.add_field(name="🔎 Web search", value=websearch, inline=True)
         embed.add_field(name="✏️ Drawing", value=drawing, inline=True)
+        embed.add_field(name="🖼️ Images", value=image_model_label(cfg.get("image_model", "auto"), lang), inline=True)
+        embed.add_field(name="🎬 Video", value=f"{video_model_label(cfg.get('video_model', 'auto'), lang)} · {cfg.get('video_seconds', 5)} {tr(lang, 'cfg_video_seconds_suffix')} · {cfg.get('video_aspect', '16:9')}", inline=True)
         embed.add_field(name="🎭 Stickers/GIFs", value=stickers, inline=True)
         embed.add_field(name="🗣 Auto-reply", value=autoreply, inline=True)
         if not is_dm:
@@ -1115,6 +1230,9 @@ class DsConfigView(discord.ui.View):
             discord.SelectOption(label=f"{tr(lang, 'cfg_websearch')}: {b('web_search_enabled')}", value="web_search_enabled"),
             discord.SelectOption(label=f"{tr(lang, 'cfg_drawing')}: {b('drawing_enabled')}", value="drawing_enabled"),
             discord.SelectOption(label=f"{tr(lang, 'cfg_image_model')}: {image_model_label(cfg.get('image_model', 'auto'), lang)}", value="image_model"),
+            discord.SelectOption(label=f"{tr(lang, 'cfg_video_model')}: {video_model_label(cfg.get('video_model', 'auto'), lang)}", value="video_model"),
+            discord.SelectOption(label=f"{tr(lang, 'cfg_video_duration')}: {cfg.get('video_seconds', 5)} {tr(lang, 'cfg_video_seconds_suffix')}", value="video_seconds"),
+            discord.SelectOption(label=f"{tr(lang, 'cfg_video_aspect')}: {cfg.get('video_aspect', '16:9')}", value="video_aspect"),
             discord.SelectOption(label=f"{tr(lang, 'cfg_effort')}: {draw_effort_label(cfg.get('draw_effort'), lang)}", value="effort"),
             discord.SelectOption(label=f"{tr(lang, 'cfg_stickers')}: {b('stickers_enabled')}", value="stickers_enabled"),
             discord.SelectOption(label=f"{tr(lang, 'cfg_autoreply')}: {b('random_reply_enabled', False)}", value="random_reply_enabled"),
@@ -1233,7 +1351,7 @@ class DsConfigView(discord.ui.View):
         if value == "image_model":
             await self._open_choice(interaction, "image_model")
             return
-        if value in ("lang", "theme", "model", "effort"):
+        if value in ("lang", "theme", "model", "effort", "video_model", "video_seconds", "video_aspect"):
             await self._open_choice(interaction, value)
             return
         await self._refresh_main(interaction)
@@ -1373,6 +1491,33 @@ class DsChoiceView(discord.ui.View):
                 for choice in IMAGE_MODEL_CHOICES
             ]
             placeholder = tr(lang, "cfg_image_model")
+        elif self.kind == "video_model":
+            cur = cfg.get("video_model", "auto")
+            hints = VIDEO_MODEL_HINTS.get(lang, VIDEO_MODEL_HINTS["ru"])
+            options = [
+                discord.SelectOption(
+                    label=video_model_label(choice, lang), value=choice, default=cur == choice,
+                    description=str(hints.get(choice, ""))[:100],
+                )
+                for choice in VIDEO_MODEL_CHOICES
+            ]
+            placeholder = tr(lang, "cfg_video_model")
+        elif self.kind == "video_seconds":
+            cur = int(cfg.get("video_seconds") or 5)
+            options = [
+                discord.SelectOption(
+                    label=f"{sec} {tr(lang, 'cfg_video_seconds_suffix')}", value=str(sec), default=cur == sec,
+                )
+                for sec in video_duration_options(cfg.get("video_model", "auto"))
+            ]
+            placeholder = tr(lang, "cfg_video_duration")
+        elif self.kind == "video_aspect":
+            cur = str(cfg.get("video_aspect") or "16:9")
+            options = [
+                discord.SelectOption(label=ratio, value=ratio, default=cur == ratio)
+                for ratio in video_aspect_options(cfg.get("video_model", "auto"))
+            ]
+            placeholder = tr(lang, "cfg_video_aspect")
         elif self.kind == "model":
             cur = cfg.get("model")
             options = [discord.SelectOption(
@@ -1422,6 +1567,22 @@ class DsChoiceView(discord.ui.View):
                 cfg["draw_effort"] = val
         elif self.kind == "image_model":
             cfg["image_model"] = val
+        elif self.kind == "video_model":
+            if val in VIDEO_MODEL_CHOICES:
+                cfg["video_model"] = val
+                opts = video_duration_options(val)
+                if int(cfg.get("video_seconds") or 5) not in opts:
+                    cfg["video_seconds"] = opts[0]
+        elif self.kind == "video_seconds":
+            try:
+                sec = int(val)
+            except (TypeError, ValueError):
+                sec = 5
+            if sec in video_duration_options(cfg.get("video_model", "auto")):
+                cfg["video_seconds"] = sec
+        elif self.kind == "video_aspect":
+            if val in ("16:9", "9:16"):
+                cfg["video_aspect"] = val
         elif self.kind == "model":
             if val == "auto":
                 cfg["model"] = None
@@ -1588,6 +1749,42 @@ async def ds_handle_config_param(message: discord.Message, user_id: int, parts: 
             cfg["draw_effort"] = effort
             save_user_configs()
             await message.reply(f"⚡ {draw_effort_label(effort, lang)}")
+        else:
+            await message.reply(tr(lang, "ds_unknown_param"))
+    elif param in ("видео_модель", "videomodel", "video_model", "видеомодель"):
+        mapping = {
+            "авто": "auto", "auto": "auto",
+            "happywan": "happywan", "хаппиван": "happywan",
+            "muse": "muse-video-2.0", "muse-video-2.0": "muse-video-2.0",
+            "grok": "grok-imagine-video-1.5", "grok-imagine-video-1.5": "grok-imagine-video-1.5",
+        }
+        model = mapping.get(val)
+        if model:
+            cfg["video_model"] = model
+            opts = video_duration_options(model)
+            if int(cfg.get("video_seconds") or 5) not in opts:
+                cfg["video_seconds"] = opts[0]
+            save_user_configs()
+            await message.reply(f"🎬 {video_model_label(model, lang)}")
+        else:
+            await message.reply(tr(lang, "ds_unknown_param"))
+    elif param in ("длительность_видео", "video_seconds", "video_duration", "секунды"):
+        try:
+            sec = int(val)
+        except ValueError:
+            sec = 0
+        if sec in video_duration_options(cfg.get("video_model", "auto")):
+            cfg["video_seconds"] = sec
+            save_user_configs()
+            await message.reply(f"⏱ {sec} {tr(lang, 'cfg_video_seconds_suffix')}")
+        else:
+            await message.reply(tr(lang, "ds_unknown_param"))
+    elif param in ("формат_видео", "video_aspect", "соотношение"):
+        raw = val.replace("x", ":").replace("х", ":")
+        if raw in ("16:9", "9:16"):
+            cfg["video_aspect"] = raw
+            save_user_configs()
+            await message.reply(f"📐 {raw}")
         else:
             await message.reply(tr(lang, "ds_unknown_param"))
     elif param in ("серия", "series"):

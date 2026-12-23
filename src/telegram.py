@@ -34,6 +34,7 @@ from src.ai import (
     wants_page_read,
 )
 from src.charts import extract_chart_marker, render_infographic
+from src.video_gen import extract_video_parts
 from src.draw import process_drawing
 from src.image_gen import (
     IMAGE_MODEL_CHOICES,
@@ -43,6 +44,7 @@ from src.image_gen import (
     generate_image,
     image_model_label,
     image_remaining,
+    image_extension,
     random_progress_phrase,
     recent_generated_images,
     remember_generated_image,
@@ -81,6 +83,8 @@ from src.ui import (
     build_model_keyboard,
     build_start_keyboard,
     build_theme_keyboard,
+    build_video_keyboard,
+    video_text,
 )
 from src.util import (
     BOT_VERSION,
@@ -575,6 +579,46 @@ async def handle_cfg_callback(call: types.CallbackQuery) -> None:
         await edit_or_send(call, image_model_text("tg", chat_id, user_id),
                             build_image_model_keyboard("tg", chat_id, user_id))
         await tg_bot.answer_callback_query(cb_id(call), image_model_label(cfg.get("image_model"), lang))
+        return
+    elif action == "video":
+        await edit_or_send(call, video_text("tg", chat_id, user_id),
+                            build_video_keyboard("tg", chat_id, user_id))
+        await tg_bot.answer_callback_query(cb_id(call))
+        return
+    elif action == "video_model_set":
+        from src.video_gen import VIDEO_MODEL_CHOICES, video_duration_options, video_model_label
+        choice = extra[0] if extra else "auto"
+        if choice in VIDEO_MODEL_CHOICES:
+            cfg["video_model"] = choice
+            opts = video_duration_options(choice)
+            if int(cfg.get("video_seconds") or 5) not in opts:
+                cfg["video_seconds"] = opts[0]
+            save_user_configs()
+        await edit_or_send(call, video_text("tg", chat_id, user_id),
+                            build_video_keyboard("tg", chat_id, user_id))
+        await tg_bot.answer_callback_query(cb_id(call), video_model_label(cfg.get("video_model"), lang))
+        return
+    elif action == "video_seconds_set":
+        from src.video_gen import video_duration_options
+        try:
+            sec = int(extra[0]) if extra else 5
+        except (TypeError, ValueError):
+            sec = 5
+        if sec in video_duration_options(cfg.get("video_model")):
+            cfg["video_seconds"] = sec
+            save_user_configs()
+        await edit_or_send(call, video_text("tg", chat_id, user_id),
+                            build_video_keyboard("tg", chat_id, user_id))
+        await tg_bot.answer_callback_query(cb_id(call), f"{cfg.get('video_seconds', 5)} {tr(lang, 'cfg_video_seconds_suffix')}")
+        return
+    elif action == "video_aspect_set":
+        raw = (extra[0] if extra else "16x9").replace("x", ":")
+        if raw in ("16:9", "9:16"):
+            cfg["video_aspect"] = raw
+            save_user_configs()
+        await edit_or_send(call, video_text("tg", chat_id, user_id),
+                            build_video_keyboard("tg", chat_id, user_id))
+        await tg_bot.answer_callback_query(cb_id(call), str(cfg.get("video_aspect", "16:9")))
         return
     elif action == "reactions":
         cfg["reactions_enabled"] = not cfg.get("reactions_enabled", True)
@@ -1328,7 +1372,7 @@ async def stream_text_via_drafts(chat_id: int, text: str, is_private: bool = Tru
 # Маркеры, которые не должны мелькать в предпросмотре стрима.
 _STREAM_HIDE_RE = re.compile(
     r'!\s*(?:separate|sep[ae]rate|react|why|reply|tell|notify(?:_owner)?|refuse|'
-    r'image|draw|term|chart|search|recall[\s_]*(?:media|file)|avatar|sticker|gif|'
+    r'image|video|draw|term|chart|search|recall[\s_]*(?:media|file)|avatar|sticker|gif|'
     r'group[\s_]*info|user[\s_]*info|read_page|page|site|files|ls|workspace|'
     r'read|cat|write|append|replace|send|sendfile|unpack|pack|run|save)'
     r'(?![A-Za-z])[^\n]*',
@@ -1341,7 +1385,7 @@ def _stream_visible(text: str) -> str:
     if not text:
         return ""
     cut = len(text)
-    for marker in ("```", "!draw", "!image", "<svg"):
+    for marker in ("```", "!draw", "!image", "!video", "<svg"):
         idx = text.find(marker)
         if idx != -1:
             cut = min(cut, idx)
@@ -1474,6 +1518,88 @@ async def read_pages_with_anim_tg(chat_id: int, reply_to: int | None, urls: list
         except Exception:
             pass
     return "\n\n".join(pages)
+
+
+_VIDEO_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_video_tg(message: Any, chat_id: int, user_id: int, spec: dict[str, Any],
+                       refs: list[bytes], after_text: str, cfg: Any, lang: str) -> None:
+    task = asyncio.create_task(
+        _run_video_tg(message, chat_id, user_id, spec, refs, after_text, cfg, lang)
+    )
+    _VIDEO_TASKS.add(task)
+    task.add_done_callback(_VIDEO_TASKS.discard)
+
+
+async def _run_video_tg(message: Any, chat_id: int, user_id: int, spec: dict[str, Any],
+                        refs: list[bytes], after_text: str, cfg: Any, lang: str) -> None:
+    """Фоновая генерация видео в Telegram: статус, прогресс, отправка."""
+    from src import video_gen
+    phrase = "генерирую видео..."
+    status = None
+    try:
+        status = await tg_bot.send_message(
+            chat_id, f"🎬 {phrase} | 0%", reply_to_message_id=message.message_id,
+        )
+    except Exception:
+        status = None
+
+    async def _progress(pct: int) -> None:
+        if status is None:
+            return
+        try:
+            await tg_bot.edit_message_text(f"🎬 {phrase} | {pct}%", chat_id, status.message_id)
+        except Exception:
+            pass
+
+    try:
+        defaults = {
+            "video_seconds": cfg.get("video_seconds", 5),
+            "video_aspect": cfg.get("video_aspect", "16:9"),
+        }
+        data = await video_gen.generate_for_user(
+            "tg", user_id, str(cfg.get("video_model") or "auto"), spec, refs,
+            defaults=defaults, progress_cb=_progress,
+        )
+    except Exception as e:
+        logger.error(f"tg video gen: {e}")
+        text = tr(lang, "video_no_balance") if "insufficient" in str(e) else tr(lang, "video_gen_fail")
+        try:
+            await tg_bot.send_message(chat_id, text, reply_to_message_id=message.message_id)
+        except Exception:
+            pass
+        data = None
+    finally:
+        if status is not None:
+            try:
+                await tg_bot.delete_message(chat_id, status.message_id)
+            except Exception:
+                pass
+    if not data:
+        return
+    segments, _ = process_ai_response(after_text or "", separate_enabled=cfg.get("separate_enabled", True))
+    caption = ""
+    if segments:
+        caption = scrub_stray_markers(segments[0])
+        if cfg.get("communication_mode", "kent") == "kent":
+            caption = strip_chat_emojis(caption)
+            caption = strip_chat_punctuation(caption)
+        caption = caption[:1024].strip()
+    try:
+        await tg_bot.send_video(
+            chat_id, InputFile(BytesIO(data), file_name="video.mp4"),
+            caption=caption or None, reply_to_message_id=message.message_id,
+        )
+        add_bot_memory(f"tg_{chat_id}", "[сгенерировал видео]" + (f" {caption}" if caption else ""))
+    except Exception as e:
+        logger.error(f"tg video send: {e}")
+        return
+    for seg in segments[1:]:
+        try:
+            await send_tg_html(chat_id, seg)
+        except Exception:
+            pass
 
 
 async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int,
@@ -1713,17 +1839,36 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                 await typing_with_delay_tg(chat_id, seg, delay=calc_typing_delay(seg, segment_index=idx))
             except Exception:
                 pass
+            sent_ok = False
             try:
-                await send_rich_message(chat_id, seg,
-                                        reply_to=message.message_id if idx == 0 else None)
+                sent_ok = bool(await send_rich_message(
+                    chat_id, seg, reply_to=message.message_id if idx == 0 else None,
+                ))
             except Exception as e:
                 logger.debug(f"early send fail: {e}")
+            if not sent_ok:
                 try:
                     await send_tg_html(chat_id, seg,
                                        reply_to=message.message_id if idx == 0 else None)
                 except Exception:
                     pass
             add_bot_memory(f"tg_{chat_id}", seg)
+
+    video_spec, video_before, video_after = extract_video_parts(answer_raw or "")
+    if video_spec is not None:
+        await _send_early(video_before)
+        answer_raw = ""
+        use_image = bool(video_spec.get("edit") or video_spec.get("input_image"))
+        refs: list[bytes] = list(user_images or []) if use_image else []
+        if use_image:
+            try:
+                last_bytes, last_kind, _last_vid = await _media().fetch_last_media_tg(chat_id)
+                if last_bytes and last_kind in ("photo", "video", "animation"):
+                    refs.append(last_bytes)
+            except Exception as e:
+                logger.warning(f"tg video ref: {e}")
+        refs = dedupe_refs(refs, 1) if refs else []
+        _schedule_video_tg(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang)
 
     effort = str(cfg.get("draw_effort") or "medium")
 
@@ -1744,7 +1889,7 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
             refs = dedupe_refs(refs, 4)
             from src.image_gen import generate_for_user, image_can_generate
             image_choice = cfg.get("image_model", "auto")
-            if image_can_generate("tg", user_id, image_choice):
+            if image_can_generate("tg", user_id, image_choice, has_refs=bool(refs)):
                 phrase = random_progress_phrase()
                 status = None
 
@@ -1847,7 +1992,8 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
 
             image_choice = cfg.get("image_model", "auto")
             png_bytes = None
-            if image_choice != "paint" and image_can_generate("tg", user_id, image_choice):
+            if image_choice != "paint" and image_can_generate("tg", user_id, image_choice,
+                                                              has_refs=bool(reference)):
                 spec = {"prompt": orig_user_text or "красивая картинка", "size": "1024x1024"}
                 try:
                     png_bytes = await generate_for_user(
@@ -2012,8 +2158,9 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
             caption = caption[:1024]
         try:
             draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
+            ext = image_extension(draw_bytes) if draw_bytes else ".png"
             sent_photo = await tg_bot.send_photo(
-                chat_id, InputFile(draw_png, file_name="drawing.png"),
+                chat_id, InputFile(draw_png, file_name=f"drawing{ext}"),
                 caption=caption or None,
                 reply_to_message_id=message.message_id,
             )

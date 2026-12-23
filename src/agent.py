@@ -248,13 +248,15 @@ async def _send_text(platform: str, chat_id: int, text: str, *, dm: bool = False
 
 async def _send_photo(platform: str, chat_id: int, png: bytes, caption: str = "",
                       *, dm: bool = False) -> bool:
+    from src.image_gen import image_extension
+    ext = image_extension(png)
     try:
         if platform == "tg":
             import io
             from telebot.types import InputFile
             from src.telegram import tg_bot
             await tg_bot.send_photo(
-                int(chat_id), InputFile(io.BytesIO(png), file_name="drawing.png"),
+                int(chat_id), InputFile(io.BytesIO(png), file_name=f"drawing{ext}"),
                 caption=(caption or "")[:1000],
             )
             return True
@@ -262,7 +264,7 @@ async def _send_photo(platform: str, chat_id: int, png: bytes, caption: str = ""
             import io
             import discord
             from src.discord_cmds import ds_bot
-            file = discord.File(fp=io.BytesIO(png), filename="drawing.png")
+            file = discord.File(fp=io.BytesIO(png), filename=f"drawing{ext}")
             if dm:
                 user = ds_bot.get_user(int(chat_id)) or await ds_bot.fetch_user(int(chat_id))
                 await user.send(content=(caption or "")[:1900] or None, file=file)
@@ -275,6 +277,58 @@ async def _send_photo(platform: str, chat_id: int, png: bytes, caption: str = ""
     except Exception as exc:
         logger.info(f"agent photo {platform}:{chat_id} failed: {type(exc).__name__}: {exc}")
     return False
+
+
+async def _send_video(platform: str, chat_id: int, data: bytes, caption: str = "",
+                      *, dm: bool = False) -> bool:
+    try:
+        if platform == "tg":
+            import io
+            from telebot.types import InputFile
+            from src.telegram import tg_bot
+            await tg_bot.send_video(
+                int(chat_id), InputFile(io.BytesIO(data), file_name="video.mp4"),
+                caption=(caption or "")[:1000] or None,
+            )
+            return True
+        if platform == "ds":
+            import io
+            import discord
+            from src.discord_cmds import ds_bot
+            file = discord.File(fp=io.BytesIO(data), filename="video.mp4")
+            if dm:
+                user = ds_bot.get_user(int(chat_id)) or await ds_bot.fetch_user(int(chat_id))
+                await user.send(content=(caption or "")[:1900] or None, file=file)
+            else:
+                channel = ds_bot.get_channel(int(chat_id))
+                if channel is None:
+                    channel = await ds_bot.fetch_channel(int(chat_id))
+                await channel.send(content=(caption or "")[:1900] or None, file=file)
+            return True
+    except Exception as exc:
+        logger.info(f"agent video {platform}:{chat_id} failed: {type(exc).__name__}: {exc}")
+    return False
+
+
+async def _outgoing_video(platform: str, chat_id: int, user_id: int,
+                          spec: dict[str, Any] | None) -> bytes | None:
+    """Видео для межчатового/самостоятельного сообщения."""
+    if not spec:
+        return None
+    from src import video_gen
+    from src.util import get_effective_config
+    try:
+        cfg = get_effective_config(platform, chat_id, user_id)
+        defaults = {
+            "video_seconds": cfg.get("video_seconds", 5),
+            "video_aspect": cfg.get("video_aspect", "16:9"),
+        }
+        return await video_gen.generate_for_user(
+            platform, user_id, str(cfg.get("video_model") or "auto"), spec, None, defaults=defaults,
+        )
+    except Exception as exc:
+        logger.info(f"agent video gen {platform}:{chat_id}: {exc}")
+        return None
 
 
 async def _outgoing_image(platform: str, chat_id: int, user_id: int,
@@ -312,6 +366,7 @@ async def deliver_message(platform: str, chat_id: int, text: str, *, user_id: in
                           dm: bool = False, clean_style: bool = False) -> bool:
     """Отправить сообщение, обработав !separate, !image и !draw."""
     from src.image_gen import extract_image_parts
+    from src.video_gen import extract_video_parts
     from src.util import extract_agent_actions, process_ai_response, scrub_stray_markers, take_reply_target
 
     def _clean(segment: str) -> str:
@@ -324,11 +379,15 @@ async def deliver_message(platform: str, chat_id: int, text: str, *, user_id: in
     # !tell/!notify_owner/!refuse не должны попадать в текст и не должны
     # перехватывать вложенный !image/!draw: иначе картинка уйдёт не в тот чат.
     text, _actions = extract_agent_actions(text or "")
-    try:
-        spec, before, after = extract_image_parts(text or "")
-    except Exception:
-        spec, before, after = None, text, ""
-    body = before if spec is not None else (text or "")
+    video_spec, video_before, video_after = extract_video_parts(text or "")
+    if video_spec is not None:
+        spec, before, after = None, video_before, video_after
+    else:
+        try:
+            spec, before, after = extract_image_parts(text or "")
+        except Exception:
+            spec, before, after = None, text, ""
+    body = before if (spec is not None or video_spec is not None) else (text or "")
 
     draw_png: bytes | None = None
     if "!draw" in body or "<svg" in body.lower():
@@ -350,7 +409,11 @@ async def deliver_message(platform: str, chat_id: int, text: str, *, user_id: in
             ok = await _send_text(platform, chat_id, segment, dm=dm) and ok
 
     caption = _clean(after or "")
-    if spec is not None:
+    if video_spec is not None:
+        video = await _outgoing_video(platform, chat_id, user_id, video_spec)
+        if video:
+            ok = await _send_video(platform, chat_id, video, caption, dm=dm) and ok
+    elif spec is not None:
         png = await _outgoing_image(platform, chat_id, user_id, spec, before or text)
         if png:
             ok = await _send_photo(platform, chat_id, png, caption, dm=dm) and ok

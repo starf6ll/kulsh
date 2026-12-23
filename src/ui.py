@@ -10,6 +10,13 @@ from typing import Any, cast
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from src.image_gen import IMAGE_MODEL_CHOICES, IMAGE_MODEL_HINTS, image_model_label
+from src.video_gen import (
+    VIDEO_MODEL_CHOICES,
+    VIDEO_MODEL_HINTS,
+    video_aspect_options,
+    video_duration_options,
+    video_model_label,
+)
 from src.util import (
     DONATE_URL,
     GITHUB_URL,
@@ -94,6 +101,8 @@ def config_text(platform: str, chat_id: int, user_id: int) -> str:
         f"{tr(lang, 'cfg_websearch')}: {search_txt}\n"
         f"{tr(lang, 'cfg_drawing')}: {on if cfg.get('drawing_enabled', True) else off}\n"
         f"{tr(lang, 'cfg_image_model')}: {image_model_label(cfg.get('image_model', 'auto'), lang)}\n"
+        f"{tr(lang, 'cfg_video_model')}: {video_model_label(cfg.get('video_model', 'auto'), lang)} · "
+        f"{cfg.get('video_seconds', 5)} {tr(lang, 'cfg_video_seconds_suffix')} · {cfg.get('video_aspect', '16:9')}\n"
         f"{tr(lang, 'cfg_effort')}: {draw_effort_label(cfg.get('draw_effort'), lang)}\n"
         f"{tr(lang, 'cfg_sep')}: {on if cfg.get('separate_enabled', True) else off}\n"
         f"{tr(lang, 'cfg_stream')}: {stream_txt}\n\n"
@@ -134,6 +143,8 @@ def build_main_config_keyboard(platform: str, chat_id: int, user_id: int,
     )
     kb.row(btn(tr(lang, "cfg_image_model") + f": {image_model_label(cfg.get('image_model', 'auto'), lang)}",
                style=None, callback_data=cb("image_model")))
+    kb.row(btn(tr(lang, "cfg_video_model") + f": {video_model_label(cfg.get('video_model', 'auto'), lang)}",
+               style=None, callback_data=cb("video")))
     kb.row(  # pyright: ignore[reportUnknownMemberType]
         btn(f"{tr(lang, 'cfg_sep')}: {'✅' if cfg.get('separate_enabled', True) else '❌'}",
             style=None, callback_data=cb("separate")),
@@ -347,6 +358,62 @@ def build_image_model_keyboard(platform: str, chat_id: int, user_id: int) -> Inl
         kb.row(btn(f"{mark} {image_model_label(choice, lang)}", style=None,
                    callback_data=cb("image_set", choice)))  # pyright: ignore[reportUnknownMemberType]
     kb.row(btn(tr(lang, "cfg_back_slash"), style="primary", callback_data=cb("sub_back")))  # pyright: ignore[reportUnknownMemberType]
+    return kb
+
+
+def video_text(platform: str, chat_id: int, user_id: int) -> str:
+    cfg = get_user_config(platform, chat_id, user_id)
+    lang = cfg.get("language", "ru")
+    current = str(cfg.get("video_model") or "auto")
+    seconds = cfg.get("video_seconds", 5)
+    aspect = cfg.get("video_aspect", "16:9")
+    hints = VIDEO_MODEL_HINTS.get(lang, VIDEO_MODEL_HINTS["ru"])
+    lines = [f"# {tr(lang, 'cfg_video_model')}", "", "---", ""]
+    lines.append(
+        f"**{tr(lang, 'cfg_current')}:** {video_model_label(current, lang)} · "
+        f"{seconds} {tr(lang, 'cfg_video_seconds_suffix')} · {aspect}"
+    )
+    lines.append("")
+    for choice in VIDEO_MODEL_CHOICES:
+        lines.append(f"• **{video_model_label(choice, lang)}** — {hints.get(choice, '')}")
+    lines.append("")
+    lines.append(
+        "Длительность и формат можно поменять здесь, а можно попросить в сообщении "
+        "(\"10 секунд\", \"вертикальное\"). Картинку первым кадром умеет Grok."
+        if lang == "ru" else
+        "Duration and aspect can be changed here or in your message. "
+        "Grok can take an image as the first frame."
+    )
+    return "\n".join(lines)
+
+
+def build_video_keyboard(platform: str, chat_id: int, user_id: int) -> InlineKeyboardMarkup:
+    cfg = get_user_config(platform, chat_id, user_id)
+    lang = cfg.get("language", "ru")
+    current = str(cfg.get("video_model") or "auto")
+    seconds_cur = cfg.get("video_seconds", 5)
+    aspect_cur = str(cfg.get("video_aspect") or "16:9")
+    cb = lambda action, *args: _cfg_cb(user_id, action, *args)  # noqa: E731
+    kb = InlineKeyboardMarkup()
+    for choice in VIDEO_MODEL_CHOICES:
+        mark = "🔘" if current == choice else "▫️"
+        kb.row(btn(f"{mark} {video_model_label(choice, lang)}", style=None,
+                   callback_data=cb("video_model_set", choice)))
+    row = []
+    for sec in video_duration_options(current):
+        mark = "🔘" if int(seconds_cur) == sec else "▫️"
+        row.append(btn(f"{mark} {sec} {tr(lang, 'cfg_video_seconds_suffix')}", style=None,
+                       callback_data=cb("video_seconds_set", str(sec))))
+    if row:
+        kb.row(*row)
+    row = []
+    for ratio in video_aspect_options(current):
+        mark = "🔘" if aspect_cur == ratio else "▫️"
+        row.append(btn(f"{mark} {ratio}", style=None,
+                       callback_data=cb("video_aspect_set", ratio.replace(":", "x"))))
+    if row:
+        kb.row(*row)
+    kb.row(btn(tr(lang, "cfg_back_slash"), style="primary", callback_data=cb("sub_back")))
     return kb
 
 

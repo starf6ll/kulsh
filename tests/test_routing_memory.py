@@ -294,7 +294,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(util.MODEL_PRICING["gpt-6.1-sol"]["output"],
                          util.MODEL_PRICING["grok-4.7"]["output"])
 
-    def test_flare_weekly_limit_is_four(self):
+    def test_flare_daily_limit_is_six_and_resets_next_day(self):
         from datetime import datetime
         from src import image_gen
         old_usage = image_gen._image_usage
@@ -302,14 +302,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(image_gen, "msk_now", return_value=datetime(2026, 11, 9, 12)), \
                     patch.object(image_gen, "_save_usage"):
-                for _ in range(3):
+                for _ in range(5):
                     self.assertTrue(image_gen.consume_image("tg", 777001))
                 self.assertEqual(image_gen.image_remaining("tg", 777001), 1)
                 self.assertTrue(image_gen.consume_image("tg", 777001))
                 self.assertFalse(image_gen.consume_image("tg", 777001))
-            with patch.object(image_gen, "msk_now", return_value=datetime(2026, 11, 16, 12)), \
+            with patch.object(image_gen, "msk_now", return_value=datetime(2026, 11, 10, 12)), \
                     patch.object(image_gen, "_save_usage"):
-                self.assertEqual(image_gen.image_remaining("tg", 777001), 4)
+                self.assertEqual(image_gen.image_remaining("tg", 777001), 6)
         finally:
             image_gen._image_usage = old_usage
 
@@ -432,7 +432,7 @@ class ImageBillingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(billing, "add_credit") as refund:
             result = await image_gen.generate_for_user("tg", 555001, "auto", {"prompt": "x"})
             self.assertEqual(result, b"png")
-            self.assertEqual(charge.call_args.args[2], 3)
+            self.assertEqual(charge.call_args.args[2], 0.5)
             refund.assert_not_called()
 
     async def test_failed_paid_image_is_refunded(self):
@@ -442,7 +442,7 @@ class ImageBillingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(billing, "add_credit") as refund:
             with self.assertRaises(RuntimeError):
                 await image_gen.generate_for_user("tg", 555002, "sunburst", {"prompt": "x"})
-            self.assertEqual(refund.call_args.args[2], 4)
+            self.assertEqual(refund.call_args.args[2], 0.5)
 
 
 class NewFeatureTests(unittest.IsolatedAsyncioTestCase):
@@ -627,6 +627,10 @@ class NewFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleaned.strip(), "")
         for name in workspace.list_files("tg", -904):
             workspace.delete_path("tg", -904, name)
+        try:
+            os.remove(os.path.join(workspace.workspace_dir("tg", -904), ".index.json"))
+        except OSError:
+            pass
         workspace.save_upload("tg", -904, "photo.jpg", b"\x89PNGdata", "image/jpeg",
                               file_id="FILEID123", message_id=7)
         base = workspace.workspace_dir("tg", -904)
@@ -659,6 +663,139 @@ class NewFeatureTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(util_mod, "download_image_bytes", AsyncMock(return_value=b"fresh")):
             self.assertTrue(await workspace.recover_file("ds", -906, "note.txt"))
         self.assertEqual(workspace.as_bytes("ds", -906, "note.txt"), b"fresh")
+
+
+class RelayMediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_image_catalog_has_no_2k_or_4k_models(self):
+        from src import image_gen
+        ids = [mid for mid in image_gen.IMAGE_MODELS]
+        self.assertEqual(len(ids), 10)
+        self.assertIn("gpt-image-2.5-flare", ids)
+        self.assertIn("gemini-nano-banana-3", ids)
+        self.assertIn("grok-imagine-image-2.0", ids)
+        for mid in ids:
+            self.assertNotIn("2k", mid)
+            self.assertNotIn("4k", mid)
+        self.assertIn("auto", image_gen.IMAGE_MODEL_CHOICES)
+        self.assertIn("paint", image_gen.IMAGE_MODEL_CHOICES)
+        for choice in image_gen.IMAGE_MODEL_CHOICES:
+            self.assertIn(choice, image_gen.IMAGE_MODEL_HINTS["ru"])
+
+    def test_image_prices_are_above_relay_cost(self):
+        from src import image_gen
+        old_usage = image_gen._image_usage
+        image_gen._image_usage = {}
+        try:
+            rate = 90.0
+            for mid, meta in image_gen.IMAGE_MODELS.items():
+                cost_rub = float(meta["usd"]) * rate
+                self.assertGreater(float(meta["rub"]), cost_rub, mid)
+            self.assertEqual(image_gen.normalize_image_choice("flare"), "gpt-image-2.5-flare")
+            self.assertEqual(image_gen.normalize_image_choice("sunburst"), "gpt-image-2.5-sunburst")
+            # после бесплатной квоты бесплатная Flare стоит 0.50 ₽
+            with patch.object(image_gen, "image_remaining", return_value=0):
+                self.assertEqual(image_gen.image_cost("tg", 1, "auto"), 0.5)
+            with patch.object(image_gen, "image_remaining", return_value=1):
+                self.assertEqual(image_gen.image_cost("tg", 1, "auto"), 0.0)
+            self.assertEqual(image_gen.image_cost("tg", 1, "gemini-nano-banana-3"), 6.0)
+            self.assertEqual(image_gen.image_cost("tg", 1, "grok-imagine-image-2.0"), 4.0)
+            self.assertEqual(image_gen.image_cost("tg", 1, "paint"), 0.0)
+        finally:
+            image_gen._image_usage = old_usage
+
+    def test_video_catalog_and_prices(self):
+        from src import video_gen
+        self.assertEqual(set(video_gen.VIDEO_MODEL_IDS),
+                         {"happywan", "muse-video-2.0", "grok-imagine-video-1.5"})
+        self.assertEqual(video_gen.VIDEO_MODELS["happywan"]["rub_per_sec"], 2.0)
+        self.assertEqual(video_gen.VIDEO_MODELS["muse-video-2.0"]["rub_per_sec"], 3.0)
+        self.assertEqual(video_gen.VIDEO_MODELS["grok-imagine-video-1.5"]["rub_per_sec"], 4.0)
+        self.assertFalse(video_gen.VIDEO_MODELS["happywan"]["input_image"])
+        self.assertTrue(video_gen.VIDEO_MODELS["grok-imagine-video-1.5"]["input_image"])
+        self.assertEqual(video_gen.video_seconds_for("happywan", 10), 10)
+        self.assertEqual(video_gen.video_seconds_for("grok-imagine-video-1.5", 5), 6)
+        self.assertEqual(video_gen.video_seconds_for("muse-video-2.0", 99), 15)
+        self.assertEqual(video_gen.normalize_aspect_ratio("portrait", "happywan"), "9:16")
+        self.assertEqual(video_gen.video_duration_options("auto"), (5, 10))
+        self.assertEqual(video_gen.video_duration_options("grok-imagine-video-1.5"), (6, 10))
+
+    def test_video_free_weekly_limit(self):
+        from datetime import datetime
+        from src import video_gen
+        old_usage = video_gen._video_usage
+        video_gen._video_usage = {}
+        try:
+            with patch.object(video_gen, "msk_now", return_value=datetime(2026, 12, 23, 12)), \
+                    patch.object(video_gen, "_save_usage"):
+                self.assertEqual(video_gen.video_free_remaining("tg", 9001), 1)
+                self.assertEqual(video_gen.video_cost("tg", 9001, "happywan", 5), 0.0)
+                self.assertTrue(video_gen.consume_free_video("tg", 9001))
+                self.assertEqual(video_gen.video_free_remaining("tg", 9001), 0)
+                self.assertEqual(video_gen.video_cost("tg", 9001, "happywan", 5), 10.0)
+                self.assertEqual(video_gen.video_cost("tg", 9001, "muse-video-2.0", 5), 15.0)
+                self.assertEqual(video_gen.video_cost("tg", 9001, "grok-imagine-video-1.5", 10), 40.0)
+                self.assertFalse(video_gen.consume_free_video("tg", 9001))
+            with patch.object(video_gen, "msk_now", return_value=datetime(2026, 12, 30, 12)), \
+                    patch.object(video_gen, "_save_usage"):
+                self.assertEqual(video_gen.video_free_remaining("tg", 9001), 1)
+        finally:
+            video_gen._video_usage = old_usage
+
+    def test_video_auto_picks_free_then_grok_for_image(self):
+        from datetime import datetime
+        from src import video_gen
+        old_usage = video_gen._video_usage
+        video_gen._video_usage = {}
+        try:
+            with patch.object(video_gen, "msk_now", return_value=datetime(2026, 12, 23, 12)), \
+                    patch("src.billing.get_balance", return_value=100.0):
+                self.assertEqual(video_gen.choose_video_model("tg", 9002, "auto"), "happywan")
+                self.assertEqual(
+                    video_gen.choose_video_model("tg", 9002, "auto", has_image=True),
+                    "grok-imagine-video-1.5",
+                )
+                self.assertEqual(
+                    video_gen.choose_video_model("tg", 9002, "muse-video-2.0"),
+                    "muse-video-2.0",
+                )
+        finally:
+            video_gen._video_usage = old_usage
+
+    async def test_video_generate_for_user_charges_and_refunds(self):
+        from src import video_gen, billing
+        with patch("src.billing.get_balance", return_value=100.0), \
+                patch.object(video_gen, "video_free_remaining", return_value=0), \
+                patch.object(video_gen, "generate_video", AsyncMock(return_value=b"mp4")), \
+                patch.object(billing, "charge_balance", return_value=True) as charge, \
+                patch.object(billing, "add_credit") as refund, \
+                patch.object(billing, "get_balance", return_value=100.0):
+            out = await video_gen.generate_for_user(
+                "tg", 9003, "muse-video-2.0", {"prompt": "x", "seconds": 5},
+            )
+            self.assertEqual(out, b"mp4")
+            self.assertEqual(charge.call_args.args[2], 15.0)
+            refund.assert_not_called()
+        with patch("src.billing.get_balance", return_value=100.0), \
+                patch.object(video_gen, "video_free_remaining", return_value=0), \
+                patch.object(video_gen, "generate_video", AsyncMock(side_effect=RuntimeError("fail"))), \
+                patch.object(billing, "add_credit") as refund, \
+                patch.object(billing, "get_balance", return_value=100.0):
+            with patch.object(billing, "charge_balance", return_value=True) as charge:
+                with self.assertRaises(RuntimeError):
+                    await video_gen.generate_for_user("tg", 9004, "grok-imagine-video-1.5",
+                                                      {"prompt": "x", "seconds": 6})
+                self.assertEqual(charge.call_args.args[2], 24.0)
+                self.assertEqual(refund.call_args.args[2], 24.0)
+
+    def test_video_marker_is_parsed(self):
+        from src import video_gen
+        text = 'ща сделаю!separateвот так\n!video\n```json\n{"prompt":"кот летит","seconds":10,"aspect_ratio":"9:16"}\n```\nдержи'
+        spec, before, after = video_gen.extract_video_parts(text)
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec["seconds"], 10)
+        self.assertEqual(spec["aspect_ratio"], "9:16")
+        self.assertIn("сделаю", before)
+        self.assertIn("держи", after)
 
 
 if __name__ == "__main__":

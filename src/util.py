@@ -46,6 +46,7 @@ except Exception:
 
 BOT_LOG_FILE: str = os.path.join(DATA_DIR, "bot.log")
 IMAGE_USAGE_FILE: str = os.path.join(DATA_DIR, "image_usage.json")
+VIDEO_USAGE_FILE: str = os.path.join(DATA_DIR, "video_usage.json")
 DONATIONS_FILE: str = os.path.join(DATA_DIR, "donations.json")
 MEMORY_FILE: str = os.path.join(DATA_DIR, "long_term_memory.json")
 USER_CONFIGS_FILE: str = os.path.join(DATA_DIR, "user_configs.json")
@@ -179,6 +180,11 @@ AI_KEY_2 = os.getenv('AI_KEY_2')
 AI_KEY_3 = os.getenv('AI_KEY_3')
 ETAGEONE_API_KEY: str = os.getenv('ETAGEONE_API_KEY') or ""
 ETAGEONE_URL = "https://api.etage.one/v1/chat/completions"
+# relay.fast — генерация картинок и видео (текстовые модели остаются на EtageOne).
+RELAY_FAST_API_KEY: str = (
+    os.getenv('RELAY_FAST_API_KEY') or os.getenv('RELAY_API_KEY') or os.getenv('RELAYFAST_API_KEY') or ""
+).strip()
+RELAY_API_BASE = "https://relay.fast/v1"
 TG_TARGET_CHAT = int(os.getenv('TG_TARGET_CHAT') or "0")
 DS_ALLOWED_GUILD_ID = int(os.getenv('DS_ALLOWED_GUILD_ID') or "0")
 DS_DONATION_CHANNEL_ID = int(os.getenv('DONATIONALERTS_CHANNEL_ID', '0'))
@@ -813,6 +819,9 @@ DEFAULT_USER_CONFIG = {
     "web_search_enabled": True,
     "drawing_enabled": True,
     "image_model": "auto",
+    "video_model": "auto",
+    "video_seconds": 5,
+    "video_aspect": "16:9",
     "draw_effort": DEFAULT_DRAW_EFFORT,
     "communication_mode": DEFAULT_COMMUNICATION_MODE,
     "reactions_enabled": True,
@@ -834,10 +843,29 @@ def get_user_config(platform: str, chat_id: int, user_id: int) -> JsonDict:
     cfg["communication_mode"] = DEFAULT_COMMUNICATION_MODE
     if str(cfg.get("draw_effort") or DEFAULT_DRAW_EFFORT) not in DRAW_EFFORTS:
         cfg["draw_effort"] = DEFAULT_DRAW_EFFORT
+    # Старые ключи моделей картинок (flare/sunburst) → id моделей relay.fast.
+    image_choice = str(cfg.get("image_model") or "auto").strip().lower()
+    image_choice = {"flare": "gpt-image-2.5-flare", "sunburst": "gpt-image-2.5-sunburst"}.get(
+        image_choice, image_choice
+    )
+    try:
+        from src.image_gen import IMAGE_MODEL_CHOICES
+        if image_choice not in IMAGE_MODEL_CHOICES:
+            image_choice = "auto"
+    except Exception:
+        pass
+    cfg["image_model"] = image_choice
     # Разбивка и стриминг взаимно исключаемы: стрим показывает один черновик,
     # разбивка шлёт несколько сообщений. Держим только разбивку.
     if cfg.get("separate_enabled", True) and cfg.get("streaming_enabled", False):
         cfg["streaming_enabled"] = False
+    try:
+        if str(cfg.get("video_aspect") or "16:9") not in ("16:9", "9:16"):
+            cfg["video_aspect"] = "16:9"
+        secs = int(cfg.get("video_seconds") or 5)
+    except (TypeError, ValueError):
+        secs = 5
+    cfg["video_seconds"] = secs if 3 <= secs <= 15 else 5
     return cfg
 
 
@@ -1148,6 +1176,7 @@ UTILITY_PATTERNS = {
 }
 STRAY_EXTRA_PATTERNS = (
     re.compile(r'!\s*image\b', re.IGNORECASE),
+    re.compile(r'!\s*video\b', re.IGNORECASE),
     re.compile(r'!\s*draw\b', re.IGNORECASE),
     re.compile(r'!\s*term\b[^\n]*', re.IGNORECASE),
     # Голый !tell без корректного адресата — это не отправка, а мусор от модели.
@@ -1365,7 +1394,7 @@ def _extract_tells(text: str) -> tuple[str, list[str]]:
         end = line_end
         next_pos = _skip_spaces(text, line_end)
         image_marker = ""
-        for candidate in ("!image", "!draw"):
+        for candidate in ("!image", "!draw", "!video"):
             if text[next_pos:next_pos + len(candidate)].lower() == candidate:
                 image_marker = candidate
                 break
@@ -1375,12 +1404,17 @@ def _extract_tells(text: str) -> tuple[str, list[str]]:
                 block = text[next_pos:block_end].strip()
                 payload = f"{payload} {block}".strip()
                 end = block_end
-        elif payload == "" or payload.endswith(("!image", "!draw")):
+        elif payload == "" or payload.endswith(("!image", "!draw", "!video")):
             block_end = _json_block_end(text, line_end)
             if block_end > line_end:
                 block = text[line_end:block_end].strip()
                 if payload == "":
-                    kind = "!draw" if '"elements"' in block else "!image"
+                    if '"elements"' in block:
+                        kind = "!draw"
+                    elif '"seconds"' in block or '"aspect_ratio"' in block or '"input_image"' in block:
+                        kind = "!video"
+                    else:
+                        kind = "!image"
                     payload = f"{kind} {block}"
                 else:
                     payload = f"{payload} {block}"
@@ -2066,7 +2100,7 @@ def find_entry_file(repo_path: str) -> str | None:
 
 # Файлы состояния, которые нельзя затирать при git reset --hard.
 _STATE_FILE_PATHS: tuple[str, ...] = (
-    USER_CONFIGS_FILE, MEMORY_FILE, DONATIONS_FILE, IMAGE_USAGE_FILE,
+    USER_CONFIGS_FILE, MEMORY_FILE, DONATIONS_FILE, IMAGE_USAGE_FILE, VIDEO_USAGE_FILE,
     DS_SCOPES_FILE, TRUSTED_CHATS_FILE, PREMIUM_STATE_FILE,
     BALANCES_FILE, DA_PROCESSED_FILE, TICKETS_FILE, DA_TOKEN_FILE,
     PROMO_FILE, ADMIN_USERS_FILE, BLOCK_FILE, ADMIN_REQUESTS_FILE,
