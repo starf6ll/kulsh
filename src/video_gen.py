@@ -508,9 +508,14 @@ async def generate_for_user(platform: str, user_id: int, choice: str, spec: dict
     if raw_seconds in (None, ""):
         raw_seconds = defaults.get("video_seconds") or defaults.get("seconds") or 5
     raw_aspect = spec.get("aspect_ratio") or spec.get("ratio") or defaults.get("video_aspect") or "16:9"
-    model_choice = spec.get("model")
-    if model_choice and str(model_choice).lower() not in VIDEO_MODEL_CHOICES:
-        model_choice = None
+    model_choice = str(spec.get("model") or "").strip().lower()
+    model_choice = {
+        "muse": "muse-video-2.0", "muse-video": "muse-video-2.0",
+        "grok": "grok-imagine-video-1.5", "grok-video": "grok-imagine-video-1.5",
+        "wan": "happywan", "happy-wan": "happywan",
+    }.get(model_choice, model_choice)
+    if model_choice and model_choice not in VIDEO_MODEL_CHOICES:
+        model_choice = ""
     effective_choice = choose_video_model(
         platform, user_id, model_choice or choice,
         has_image=has_image, requested_seconds=int(raw_seconds) if str(raw_seconds).isdigit() else 5,
