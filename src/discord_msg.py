@@ -18,6 +18,7 @@ import discord
 from src.ai import format_search_results, ask_ai_async, extract_memory, web_search
 from src.charts import render_infographic
 from src.discord_cmds import (
+    build_ds_logs_content,
     ds_handle_config,
     ds_handle_config_param,
     get_avatar_description_ds,
@@ -369,19 +370,11 @@ async def on_message(message: discord.Message) -> None:
             await message.reply(tr(lang, "ds_update_no_access"))
             return
         try:
-            tail = read_log_tail(20)
-            intro = tr(lang, "ds_logs_content")
+            content, log_path = build_ds_logs_content(lang)
             try:
-                await message.reply(
-                    content=f"{intro}\n```\n{tail}\n```" if len(tail) <= 1900 else intro,
-                    file=discord.File('bot.log'),
-                )
+                await message.reply(content=content, file=discord.File(log_path))
             except FileNotFoundError:
-                await message.reply(f"{intro}\n```\n{tail}\n```" if len(tail) <= 1900 else f"{intro}\n\n{tail}")
-                return
-            if len(tail) > 1900:
-                for chunk in chunk_text(tail, 1900):
-                    await message.channel.send(f"```\n{chunk}\n```")
+                await message.reply(content=content)
         except Exception as e:
             await message.reply(f"Ошибка: {e}")
         return

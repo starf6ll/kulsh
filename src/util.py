@@ -185,6 +185,7 @@ RELAY_FAST_API_KEY: str = (
     os.getenv('RELAY_FAST_API_KEY') or os.getenv('RELAY_API_KEY') or os.getenv('RELAYFAST_API_KEY') or ""
 ).strip()
 RELAY_API_BASE = "https://relay.fast/v1"
+RELAY_CHAT_URL = "https://relay.fast/v1/chat/completions"
 TG_TARGET_CHAT = int(os.getenv('TG_TARGET_CHAT') or "0")
 DS_ALLOWED_GUILD_ID = int(os.getenv('DS_ALLOWED_GUILD_ID') or "0")
 DS_DONATION_CHANNEL_ID = int(os.getenv('DONATIONALERTS_CHANNEL_ID', '0'))
@@ -289,6 +290,23 @@ GEMINI_MODELS = (
     "gemini-2.5-flash-lite",
 )
 
+# Отдельная категория в меню выбора модели (под всеми разработчиками).
+UNCENSORED_GROUP = "__uncensored__"
+# Модели без цензуры (abliterated). В интерфейсе — «Без цензуры» / Uncensored.
+ABLITERATED_MODELS: tuple[str, ...] = (
+    "glm-5.3-flash-abliterated",
+    "deepseek-v4.1-flash-1214-abliterated",
+)
+# Скрытый серверный роутер: провайдеры в порядке от дешёвого к дорогому.
+ABLITERATED_PROVIDERS: dict[str, tuple[str, ...]] = {
+    "glm-5.3-flash-abliterated": ("etageone",),
+    "deepseek-v4.1-flash-1214-abliterated": ("relay", "etageone"),
+}
+# ID модели у конкретного провайдера, если отличается от внутреннего.
+PROVIDER_MODEL_IDS: dict[tuple[str, str], str] = {
+    ("etageone", "deepseek-v4.1-flash-1214-abliterated"): "deepseek-v4.1-flash-1017-abliterated",
+}
+
 # Порядок компаний в меню. Внутри — от сильных к дешёвым.
 MODEL_GROUPS: list[tuple[str, list[str]]] = [
     ("Anthropic", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-haiku-5-5"]),
@@ -299,6 +317,7 @@ MODEL_GROUPS: list[tuple[str, list[str]]] = [
     ("Z.AI", ["glm-5.3-flash"]),
     ("xAI", ["grok-4.7"]),
     ("Alibaba", ["qwen3.8-max-0902"]),
+    (UNCENSORED_GROUP, list(ABLITERATED_MODELS)),
 ]
 
 MODEL_GROUPS = [(company, [m for m in models if m]) for company, models in MODEL_GROUPS]
@@ -379,6 +398,14 @@ MODEL_PRICING: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 0.6, "output": 3.2, "cache_read": 0.06, "cache_write": 0.6},
     "claude-sonnet-5-5": {"input": 0.4, "output": 2.0, "cache_read": 0.04, "cache_write": 0.4},
     "qwen3.8-max-0902": {"input": 0.2, "output": 1.0, "cache_read": 0.02, "cache_write": 0.0},
+    # Без цензуры (abliterated): Etage $0.156/$0.65 (GLM) и $0.156/$0.585 (DeepSeek),
+    # у Relay DeepSeek дешевле ($0.145/$0.58) — поэтому роутер сначала идёт туда.
+    "glm-5.3-flash-abliterated": {
+        "input": 0.312, "output": 1.3, "cache_read": 0.065, "cache_write": 0.0,
+    },
+    "deepseek-v4.1-flash-1214-abliterated": {
+        "input": 0.312, "output": 1.17, "cache_read": 0.0494, "cache_write": 0.0,
+    },
 }
 
 PAID_MODELS = tuple(MODEL_PRICING.keys())
@@ -409,9 +436,19 @@ def model_cost_rub(model: str, usage: dict[str, Any] | None) -> float:
     return round(usd * USD_TO_RUB, 6)
 
 
+def model_group_label(company: str, lang: str = "ru") -> str:
+    if company == UNCENSORED_GROUP:
+        return tr(lang, "group_uncensored")
+    return company
+
+
 def model_display_name(model: str | None, lang: str = "ru") -> str:
     if not model:
         return "🎲 авто (по сложности и балансу)" if lang == "ru" else "🎲 auto (task and balance)"
+    if model == "glm-5.3-flash-abliterated":
+        return f"🧊 GLM 5.3 Flash — {tr(lang, 'uncensored_label')}"
+    if model == "deepseek-v4.1-flash-1214-abliterated":
+        return f"🐋 DeepSeek V4.1 Flash — {tr(lang, 'uncensored_label')}"
     if model.startswith("claude-"):
         parts = model.split("-")
         family = parts[1].capitalize() if len(parts) > 1 else "Claude"

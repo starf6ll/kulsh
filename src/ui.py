@@ -31,6 +31,7 @@ from src.util import (
     get_user_config,
     is_paid_model,
     model_display_name,
+    model_group_label,
 )
 
 
@@ -196,7 +197,8 @@ def build_model_keyboard(platform: str, chat_id: int, user_id: int,
         row: list[StyledButton] = []
         for i, (company, models) in enumerate(MODEL_GROUPS):
             mark = "🔘" if (cur and cur in models) else "▫️"
-            row.append(btn(f"{mark} {company}", style=None, callback_data=cb("model_co", str(i))))
+            row.append(btn(f"{mark} {model_group_label(company, lang)}", style=None,
+                           callback_data=cb("model_co", str(i))))
             if len(row) == 2:
                 kb.row(*row)  # pyright: ignore[reportUnknownMemberType]
                 row = []
@@ -436,7 +438,7 @@ def model_picker_text(platform: str, chat_id: int, user_id: int,
     else:
         company_index = max(0, min(company_index, len(MODEL_GROUPS) - 1))
         company, _models = MODEL_GROUPS[company_index]
-        lines.append(f"**{company}**")
+        lines.append(f"**{model_group_label(company, lang)}**")
         lines.append("")
         lines.append(tr(lang, "cfg_pick_model"))
     return "\n".join(lines).rstrip()

@@ -107,6 +107,7 @@ from src.util import (
     json_str,
     logger,
     model_display_name,
+    model_group_label,
     is_paid_model,
     premium_functions_enabled,
     process_ai_response,
@@ -1541,7 +1542,7 @@ class DsChoiceView(discord.ui.View):
             for i, (company, models) in enumerate(MODEL_GROUPS):
                 has_current = bool(cur and cur in models)
                 options.append(discord.SelectOption(
-                    label=company,
+                    label=model_group_label(company, lang)[:100],
                     value=f"co:{i}",
                     default=has_current,
                 ))
@@ -1649,7 +1650,7 @@ class DsModelView(discord.ui.View):
             options.append(discord.SelectOption(
                 label=label[:100], value=str(idx), default=cur == m,
             ))
-        sel = discord.ui.Select(placeholder=company[:100], options=options[:25], row=0)
+        sel = discord.ui.Select(placeholder=model_group_label(company, lang)[:100], options=options[:25], row=0)
         sel.callback = self._on_select
         self.add_item(sel)
 
@@ -2481,6 +2482,25 @@ async def ds_slash_recall(interaction: discord.Interaction, count: int = 3) -> N
         await interaction.followup.send(tr(lang, "recall_fail"))
 
 
+def build_ds_logs_content(lang: str, limit: int = 2000) -> tuple[str, str]:
+    """Текст для Discord-сообщения с логом: строго <= 2000 символов + путь к файлу.
+
+    Discord отклоняет content длиннее 2000 (50035 Invalid Form Body), поэтому
+    режем хвост с запасом на вступление и ```-обёртку, а полный лог кладём файлом.
+    """
+    tail = read_log_tail(20)
+    intro = tr(lang, "ds_logs_content")
+    max_tail = max(0, limit - len(intro) - 12)
+    if max_tail == 0:
+        clipped = ""
+    elif len(tail) > max_tail:
+        clipped = tail[-max_tail:]
+    else:
+        clipped = tail
+    content = f"{intro}\n```\n{clipped}\n```"
+    return content[:limit], BOT_LOG_FILE
+
+
 async def ds_slash_logs(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True)
     lang = ds_lang_of(interaction)
@@ -2488,11 +2508,9 @@ async def ds_slash_logs(interaction: discord.Interaction) -> None:
         await interaction.followup.send(tr(lang, "ds_update_no_access"), ephemeral=True)
         return
     try:
-        tail = read_log_tail(20)
-        intro = tr(lang, "ds_logs_content")
-        content = f"{intro}\n```\n{tail}\n```" if len(tail) <= 1900 else f"{intro}\n\n{tail[:1900]}"
+        content, log_path = build_ds_logs_content(lang)
         try:
-            await interaction.followup.send(content=content, file=discord.File(BOT_LOG_FILE), ephemeral=True)
+            await interaction.followup.send(content=content, file=discord.File(log_path), ephemeral=True)
         except FileNotFoundError:
             await interaction.followup.send(content=content, ephemeral=True)
     except Exception as e:

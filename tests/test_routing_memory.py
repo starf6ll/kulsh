@@ -931,5 +931,93 @@ class SearchRankingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://x", txt)
 
 
+class UncensoredAndLogsTests(unittest.IsolatedAsyncioTestCase):
+    def test_models_in_separate_localized_group(self):
+        from src import util
+        self.assertEqual(util.MODEL_GROUPS[-1][0], util.UNCENSORED_GROUP)
+        self.assertEqual(set(util.MODEL_GROUPS[-1][1]), set(util.ABLITERATED_MODELS))
+        self.assertEqual(set(util.ABLITERATED_MODELS),
+                         {"glm-5.3-flash-abliterated", "deepseek-v4.1-flash-1214-abliterated"})
+        for m in util.ABLITERATED_MODELS:
+            self.assertIn(m, util.MODEL_LIST)
+            self.assertTrue(util.is_paid_model(m))
+            ru = util.model_display_name(m, "ru")
+            en = util.model_display_name(m, "en")
+            self.assertIn("Без цензуры", ru)
+            self.assertIn("Uncensored", en)
+            self.assertNotIn("Abliterated", ru)
+            self.assertNotIn("Abliterated", en)
+        self.assertEqual(util.model_group_label(util.UNCENSORED_GROUP, "ru"), "Без цензуры")
+        self.assertEqual(util.model_group_label(util.UNCENSORED_GROUP, "en"), "Uncensored")
+        self.assertEqual(util.ABLITERATED_PROVIDERS["glm-5.3-flash-abliterated"], ("etageone",))
+        self.assertEqual(util.ABLITERATED_PROVIDERS["deepseek-v4.1-flash-1214-abliterated"],
+                         ("relay", "etageone"))
+        self.assertEqual(
+            util.PROVIDER_MODEL_IDS[("etageone", "deepseek-v4.1-flash-1214-abliterated")],
+            "deepseek-v4.1-flash-1017-abliterated",
+        )
+
+    async def test_abliterated_router_falls_back_and_trims_context(self):
+        from src import ai
+        calls: list[tuple[str, str, list[dict]]] = []
+
+        async def fake_chat(provider, url, api_key, model_name, messages, temp, on_delta=None):
+            calls.append((provider, model_name, messages))
+            if provider == "relay":
+                return None, None
+            return "готово", None
+
+        hist = [{"role": "user", "text": ("x" * 5000) + f" #{i}"} for i in range(8)]
+        with patch.object(ai, "RELAY_FAST_API_KEY", "test-relay"), \
+                patch.object(ai, "ETAGEONE_API_KEY", "test-etage"), \
+                patch.object(ai, "has_balance_for_paid", return_value=True), \
+                patch.object(ai, "charge_balance", return_value=True), \
+                patch.object(ai, "_note_request"), \
+                patch.object(ai, "_ask_openai_chat", fake_chat):
+            out = await ai.ask_ai_async(
+                prompt="привет", messages=hist,
+                model_override="deepseek-v4.1-flash-1214-abliterated",
+                chat_id=-100, user_id=1, platform="tg", context_type="default",
+            )
+        self.assertEqual(out, "готово")
+        self.assertEqual([(p, m) for p, m, _ in calls],
+                         [("relay", "deepseek-v4.1-flash-1214-abliterated"),
+                          ("etageone", "deepseek-v4.1-flash-1017-abliterated")])
+        sent = calls[-1][2]
+        non_system = [m for m in sent if m.get("role") != "system"]
+        self.assertLessEqual(len(non_system), 4)
+        for m in non_system:
+            self.assertIsInstance(m.get("content"), str)
+            self.assertLessEqual(len(m["content"]), 1200)
+
+        calls.clear()
+        with patch.object(ai, "RELAY_FAST_API_KEY", "test-relay"), \
+                patch.object(ai, "ETAGEONE_API_KEY", "test-etage"), \
+                patch.object(ai, "has_balance_for_paid", return_value=True), \
+                patch.object(ai, "charge_balance", return_value=True), \
+                patch.object(ai, "_note_request"), \
+                patch.object(ai, "_ask_openai_chat", fake_chat):
+            out2 = await ai.ask_ai_async(
+                prompt="привет", messages=hist,
+                model_override="glm-5.3-flash-abliterated",
+                chat_id=-100, user_id=1, platform="tg", context_type="default",
+            )
+        self.assertEqual(out2, "готово")
+        self.assertEqual([(p, m) for p, m, _ in calls], [("etageone", "glm-5.3-flash-abliterated")])
+
+    def test_discord_logs_fit_2000_limit(self):
+        from src import discord_cmds
+        long_tail = "\n".join(f"2026-12-24 10:00:{i:02d} | INFO | " + "x" * 200 for i in range(20))
+        with patch.object(discord_cmds, "read_log_tail", return_value=long_tail):
+            content, path = discord_cmds.build_ds_logs_content("ru")
+        self.assertLessEqual(len(content), 2000)
+        self.assertTrue(content.startswith("```") or "\n```\n" in content or "```" in content)
+        self.assertTrue(path.endswith("bot.log"))
+        with patch.object(discord_cmds, "read_log_tail", return_value="short tail"):
+            content_en, _ = discord_cmds.build_ds_logs_content("en")
+        self.assertLessEqual(len(content_en), 2000)
+        self.assertIn("short tail", content_en)
+
+
 if __name__ == "__main__":
     unittest.main()

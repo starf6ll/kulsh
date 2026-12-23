@@ -20,6 +20,10 @@ from src.util import (
     ETAGEONE_MODELS,
     ETAGEONE_URL,
     MODEL_LIST,
+    ABLITERATED_PROVIDERS,
+    PROVIDER_MODEL_IDS,
+    RELAY_CHAT_URL,
+    RELAY_FAST_API_KEY,
     NO_SPLIT_MARKER,
     SearchHit,
     JsonDict,
@@ -1056,6 +1060,49 @@ def _note_request(platform: str, user_id: int | None, model_name: str,
         pass
 
 
+UNCENSORED_HISTORY_MESSAGES = 4
+UNCENSORED_USER_CHARS = 1200
+UNCENSORED_MODEL_CHARS = 600
+
+
+def _trim_uncensored_payload(contents: list[dict[str, Any]], base_context: str,
+                             platform: str, chat_id: int | None, user_id: int | None,
+                             system_instruction_override: str | None,
+                             ) -> tuple[list[dict[str, Any]], str]:
+    """Сильнее режет контекст для моделей без цензуры: они дороже.
+    Компактный системный промпт, последние 4 реплики и укороченные тексты."""
+    if system_instruction_override is None:
+        try:
+            if chat_id is not None and user_id is not None:
+                ctx = build_system_prompt(platform, chat_id, user_id, compact=True)
+            else:
+                ctx = build_system_prompt(platform, chat_id or 0, user_id or 0, compact=True)
+            ctx += "\n\n" + _time_block()
+        except Exception:
+            ctx = base_context
+    else:
+        ctx = base_context[:4000]
+    trimmed: list[dict[str, Any]] = []
+    for item in contents[-UNCENSORED_HISTORY_MESSAGES:]:
+        role = item.get("role")
+        parts = item.get("parts")
+        new_parts: list[dict[str, Any]] = []
+        if isinstance(parts, list):
+            for p in cast(list[Any], parts):
+                if not isinstance(p, dict):
+                    continue
+                text = p.get("text")
+                if isinstance(text, str):
+                    cap = UNCENSORED_USER_CHARS if role == "user" else UNCENSORED_MODEL_CHARS
+                    new_parts.append({"text": text[:cap]})
+                # inline-картинки и прочие блоки не тащим — экономим токены.
+        if new_parts:
+            trimmed.append({"role": role, "parts": new_parts})
+    if not trimmed:
+        trimmed = contents[-2:]
+    return trimmed, ctx
+
+
 async def ask_ai_async(
     prompt: str | None = None,
     context_type: str | None = "default",
@@ -1254,7 +1301,7 @@ async def ask_ai_async(
 
     gemini_models = [
         m for m in models_to_try
-        if m not in ETAGEONE_MODELS
+        if m not in ETAGEONE_MODELS and m not in ABLITERATED_PROVIDERS
     ]
     total_attempt = 0
     total_max = len(gemini_models) * len(AI_KEYS)
@@ -1264,6 +1311,36 @@ async def ask_ai_async(
             contents, base_context,
             embed_system=model_name in EMBED_SYSTEM_MODELS,
         )
+        if model_name in ABLITERATED_PROVIDERS:
+            # Скрытый роутер «без цензуры»: сначала более дешёвый провайдер,
+            # при ошибке — следующий, более дорогой. Пользователь видит одну модель.
+            trimmed_contents, trimmed_ctx = _trim_uncensored_payload(
+                contents, base_context, platform, chat_id, user_id, system_instruction_override,
+            )
+            trimmed_messages = _to_openai_messages(
+                trimmed_contents, trimmed_ctx,
+                embed_system=model_name in EMBED_SYSTEM_MODELS,
+            )
+            stream_cb = on_delta
+            for provider in ABLITERATED_PROVIDERS[model_name]:
+                if provider == "relay":
+                    if not RELAY_FAST_API_KEY:
+                        continue
+                    provider_url, provider_key = RELAY_CHAT_URL, RELAY_FAST_API_KEY
+                else:
+                    if not ETAGEONE_API_KEY:
+                        continue
+                    provider_url, provider_key = ETAGEONE_URL, ETAGEONE_API_KEY
+                provider_model = PROVIDER_MODEL_IDS.get((provider, model_name), model_name)
+                answer, usage = await _ask_openai_chat(
+                    provider, provider_url, provider_key, provider_model,
+                    trimmed_messages, temp, on_delta=stream_cb,
+                )
+                if answer:
+                    _bill_model(platform, chat_id, user_id, model_name, usage)
+                    _note_request(platform, user_id, model_name, usage, answer, context_type, no_fallback)
+                    return answer
+            continue
         if model_name in ETAGEONE_MODELS:
             stream_cb = on_delta
             on_delta = None  # стримим только попытку, которая реально отвечает

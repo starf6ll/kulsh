@@ -36,6 +36,8 @@ TEXTS: dict[str, tuple[str, str]] = {
     "cfg_effort_low":          ("Низкие", "Low"),
     "cfg_effort_medium":       ("Средние", "Medium"),
     "cfg_video_model":         ("🎬 Видео модель", "🎬 Video model"),
+    "group_uncensored":        ("Без цензуры", "Uncensored"),
+    "uncensored_label":        ("Без цензуры", "Uncensored"),
     "cfg_video_duration":      ("⏱ Длительность видео", "⏱ Video duration"),
     "cfg_video_aspect":        ("📐 Формат видео", "📐 Video aspect ratio"),
     "cfg_video_seconds_suffix": ("сек", "sec"),
