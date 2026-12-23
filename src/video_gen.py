@@ -25,6 +25,7 @@ from src.util import (
     VIDEO_USAGE_FILE,
     logger,
     msk_now,
+    split_plain_marker_prompt,
 )
 
 VIDEO_FREE_WEEKLY_LIMIT = 1
@@ -332,6 +333,11 @@ def extract_video_parts(text: str) -> tuple[dict[str, Any] | None, str, str]:
             spec_text = rest[start:end + 1]
             consumed = end + 1
     if not spec_text:
+        # Модель иногда пишет «!video мопс говорит...» простым текстом вместо
+        # JSON — это не повод кидать промпт пользователю: берём его как prompt.
+        prompt_plain, after_plain = split_plain_marker_prompt(rest)
+        if len(prompt_plain) >= 3:
+            return {"prompt": prompt_plain[:2500]}, before, after_plain
         return None, "", ""
     try:
         spec = json.loads(spec_text)
@@ -495,13 +501,20 @@ async def generate_video(model: str, prompt: str, seconds: int, aspect_ratio: st
 async def generate_for_user(platform: str, user_id: int, choice: str, spec: dict[str, Any],
                             refs: list[bytes] | None = None,
                             defaults: dict[str, Any] | None = None,
-                            progress_cb: Callable[[int], Awaitable[None]] | None = None) -> bytes | None:
+                            progress_cb: Callable[[int], Awaitable[None]] | None = None,
+                            fallback_prompt: str | None = None) -> bytes | None:
     """Генерирует видео для пользователя со списанием/возвратом баланса."""
     from src.billing import add_credit, charge_balance
     defaults = defaults or {}
     prompt = str(spec.get("prompt") or spec.get("description") or "").strip()
     if not prompt:
         raise RuntimeError("empty video prompt")
+    from src.util import is_generic_media_prompt
+    fb = (fallback_prompt or "").strip()
+    if is_generic_media_prompt(prompt) and fb and not is_generic_media_prompt(fb):
+        # Модель написала заглушку «крутой видос по твоему промпту» — берём
+        # конкретную просьбу пользователя (с мопсом, сюжетом и т.д.).
+        prompt = fb
     prompt = prompt[:2500]
     has_image = bool(refs)
     raw_seconds = spec.get("seconds")

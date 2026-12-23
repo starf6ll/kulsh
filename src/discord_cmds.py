@@ -109,6 +109,7 @@ from src.util import (
     model_display_name,
     model_group_label,
     is_paid_model,
+    get_chat_memory,
     premium_functions_enabled,
     process_ai_response,
     recent_messages,
@@ -124,6 +125,8 @@ from src.util import (
     tr,
     wants_drawing,
     wants_reference_image,
+    wants_video,
+    REDO_INTENT_PATTERN,
     add_media_history,
     DRAW_EFFORTS,
     draw_effort_label,
@@ -413,9 +416,9 @@ _VIDEO_TASKS: set[asyncio.Task[Any]] = set()
 
 def _schedule_video_ds(message: discord.Message, chat_id: int, user_id: int,
                        spec: dict[str, Any], refs: list[bytes], after_text: str,
-                       cfg: Any, lang: str) -> None:
+                       cfg: Any, lang: str, user_text: str = "") -> None:
     task = asyncio.create_task(
-        _run_video_ds(message, chat_id, user_id, spec, refs, after_text, cfg, lang)
+        _run_video_ds(message, chat_id, user_id, spec, refs, after_text, cfg, lang, user_text)
     )
     _VIDEO_TASKS.add(task)
     task.add_done_callback(_VIDEO_TASKS.discard)
@@ -423,7 +426,7 @@ def _schedule_video_ds(message: discord.Message, chat_id: int, user_id: int,
 
 async def _run_video_ds(message: discord.Message, chat_id: int, user_id: int,
                         spec: dict[str, Any], refs: list[bytes], after_text: str,
-                        cfg: Any, lang: str) -> None:
+                        cfg: Any, lang: str, user_text: str = "") -> None:
     """Фоновая генерация видео в Discord: статус, прогресс, отправка."""
     from src import video_gen
     phrase = "генерирую видео..."
@@ -448,7 +451,7 @@ async def _run_video_ds(message: discord.Message, chat_id: int, user_id: int,
         }
         data = await video_gen.generate_for_user(
             "ds", user_id, str(cfg.get("video_model") or "auto"), spec, refs,
-            defaults=defaults, progress_cb=_progress,
+            defaults=defaults, progress_cb=_progress, fallback_prompt=user_text,
         )
     except Exception as e:
         logger.error(f"ds video gen: {e}")
@@ -719,7 +722,8 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
             # только своя недавняя картинка, не чужое фото из истории чата
             refs = recent_generated_images(f"ds_{chat_id}", 1)
         refs = dedupe_refs(refs, 1) if refs else []
-        _schedule_video_ds(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang)
+        _schedule_video_ds(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang,
+                           orig_user_text or "")
 
     if cfg.get("drawing_enabled", True):
         image_spec, image_before, image_after = extract_image_parts(answer_raw or "")
@@ -854,6 +858,39 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
             logger.error(f"ds forced draw: {e}")
         if draw_png is not None:
             logger.info(f"🎨 принудительный рисунок ds:{chat_id}")
+
+    # Явная просьба сделать видео (или «по новой» после видео), а модель
+    # не выдала !video — генерируем сами, не отправляем текст-промпт.
+    if not video_scheduled and draw_png is None and cfg.get("drawing_enabled", True):
+        recent_mem = list(get_chat_memory(f"ds_{chat_id}"))
+        recent_texts = [str(m.get("text") or "") for m in recent_mem[-10:]]
+        recent_has_video = any(
+            ("[сгенерировал видео]" in t or "!video" in t) for t in recent_texts
+        )
+        video_redo = bool(recent_has_video and REDO_INTENT_PATTERN.search(orig_user_text or ""))
+        if wants_video(orig_user_text) or video_redo:
+            prompt_v = (orig_user_text or "").strip()
+            if video_redo and not wants_video(prompt_v):
+                for m in reversed(recent_mem[-10:]):
+                    if m.get("type") != "user":
+                        continue
+                    cand = str(m.get("text") or "").strip()
+                    if cand and len(cand) > 4 and not REDO_INTENT_PATTERN.search(cand):
+                        prompt_v = cand
+                        break
+            if (answer_raw or "").strip():
+                early = scrub_stray_markers(answer_raw).strip()
+                if early and len(early) <= 120:
+                    await _send_early(early)
+                answer_raw = ""
+            use_ref = bool(user_images and wants_reference_image(orig_user_text))
+            vrefs = dedupe_refs(list(user_images or []), 1) if use_ref else []
+            if use_ref and not vrefs:
+                vrefs = recent_generated_images(f"ds_{chat_id}", 1)
+            spec_v = {"prompt": prompt_v or "красивый короткий ролик", "input_image": bool(vrefs)}
+            _schedule_video_ds(message, chat_id, user_id, spec_v, vrefs, "", cfg, lang,
+                               orig_user_text or prompt_v)
+            video_scheduled = True
 
     if (wants_drawing(orig_user_text, has_draw_context=bool(user_images) or bool(recent_draws))
             and draw_png is None and not (answer_raw or "").strip()):

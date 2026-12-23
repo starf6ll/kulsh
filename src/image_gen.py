@@ -27,6 +27,7 @@ from src.util import (
     RELAY_FAST_API_KEY,
     logger,
     msk_now,
+    split_plain_marker_prompt,
 )
 
 # Бесплатных невекторных (не !draw) картинок в день на пользователя.
@@ -393,6 +394,11 @@ def extract_image_parts(text: str) -> tuple[dict[str, Any] | None, str, str]:
             spec_text = rest[start:end + 1]
             consumed = end + 1
     if not spec_text:
+        # Модель иногда пишет «!image кот в космосе» без JSON — не отправляем
+        # это текстом пользователю, а берём как prompt.
+        prompt_plain, after_plain = split_plain_marker_prompt(rest)
+        if len(prompt_plain) >= 3:
+            return {"prompt": prompt_plain[:4000]}, before, after_plain
         return None, "", ""
     try:
         spec = json.loads(spec_text)

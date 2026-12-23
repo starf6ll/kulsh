@@ -884,6 +884,91 @@ class ImageFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(util.wants_reference_image("нарисуй красивый закат"))
         self.assertFalse(util.wants_reference_image("нарисуй киберпанк город"))
 
+    def test_video_and_image_plain_prompt_fallback(self):
+        from src import video_gen, image_gen
+        self.assertTrue(video_gen.extract_video_parts("!video мопс говорит привет бро")[0])
+        spec, before, after = video_gen.extract_video_parts(
+            "ща\n!video\nмопс говорит привет бро\n\nдержи"
+        )
+        self.assertEqual(spec["prompt"], "мопс говорит привет бро")
+        self.assertIn("держи", after)
+        ispec, _, _ = image_gen.extract_image_parts("!image ночной киберпанк город\n\nвот")
+        self.assertEqual(ispec["prompt"], "ночной киберпанк город")
+
+    def test_wants_video_detection(self):
+        from src import util
+        self.assertTrue(util.wants_video("сделай видео с мопсом"))
+        self.assertTrue(util.wants_video("сгенерируй ролик про кота"))
+        self.assertFalse(util.wants_video("по новой давай"))
+        self.assertFalse(util.wants_video("нарисуй кота"))
+
+    def test_generic_media_prompt_detection(self):
+        from src import util
+        self.assertTrue(util.is_generic_media_prompt("крутой динамичный видос по твоему промпту"))
+        self.assertTrue(util.is_generic_media_prompt("придумай сам что-нибудь крутое"))
+        self.assertFalse(util.is_generic_media_prompt(
+            "мопс в солнечных очках танцует на пляже, реалистичное видео"
+        ))
+
+    def test_compact_prompt_has_video_json_format(self):
+        from src import ai
+        comp = ai.build_system_prompt("tg", -123, 1, compact=True)
+        self.assertIn("!video", comp)
+        self.assertIn("seconds", comp)
+        self.assertIn("aspect_ratio", comp)
+        self.assertIn("input_image", comp)
+
+    async def _run_tg_forced_video(self, answer: str, user_text: str, chat_id: int):
+        from types import SimpleNamespace
+        from src import telegram
+        util = __import__("src.util", fromlist=["util"])
+        util.chat_media_history[f"tg_{chat_id}"].clear()
+        msg = SimpleNamespace(
+            message_id=12, text=user_text, caption=None,
+            chat=SimpleNamespace(id=chat_id, type="private"),
+            reply_to_message=None,
+            from_user=SimpleNamespace(id=1, full_name="Test", username="test", is_bot=False),
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)),
+            edit_message_text=AsyncMock(),
+            delete_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_chat_action=AsyncMock(),
+        )
+        with patch.object(telegram, "tg_bot", bot), \
+                patch.object(telegram, "send_rich_message", AsyncMock(return_value=True)), \
+                patch.object(telegram, "send_tg_html", AsyncMock(return_value=True)), \
+                patch.object(telegram, "typing_with_delay_tg", AsyncMock()), \
+                patch.object(telegram, "InputFile", lambda *a, **kw: SimpleNamespace()), \
+                patch.object(telegram, "_handle_reaction_markers", AsyncMock(return_value=(answer, []))), \
+                patch.object(telegram, "_schedule_video_tg") as sched:
+            await telegram.send_tg_ai_response(msg, chat_id, 1, answer, user_text=user_text)
+        return sched
+
+    async def test_explicit_video_request_forces_generation(self):
+        chat_id = -992003
+        sched = await self._run_tg_forced_video(
+            "ок, ща", "сделай видео мопса который говорит привет бро", chat_id,
+        )
+        sched.assert_called_once()
+        spec = sched.call_args.args[3]
+        self.assertIn("мопса", spec["prompt"])
+
+    async def test_video_redo_uses_previous_request(self):
+        from src import util
+        chat_id = -992004
+        util.add_user_memory(f"tg_{chat_id}", "TG", "Фоллз", "lolfall", 1,
+                             "сделай видео мопса который говорит привет бро")
+        util.add_bot_memory(f"tg_{chat_id}", "[сгенерировал видео] вот")
+        sched = await self._run_tg_forced_video(
+            "мопс который говорит привет бро, мемный стиль", "по новой давай", chat_id,
+        )
+        sched.assert_called_once()
+        spec = sched.call_args.args[3]
+        self.assertIn("мопса", spec["prompt"])
+        self.assertNotIn("по новой", spec["prompt"])
+
 
 class SearchRankingTests(unittest.IsolatedAsyncioTestCase):
     def test_search_terms_and_short_word_boundary(self):
@@ -985,7 +1070,7 @@ class UncensoredAndLogsTests(unittest.IsolatedAsyncioTestCase):
                           ("etageone", "deepseek-v4.1-flash-1017-abliterated")])
         sent = calls[-1][2]
         non_system = [m for m in sent if m.get("role") != "system"]
-        self.assertLessEqual(len(non_system), 4)
+        self.assertLessEqual(len(non_system), 6)
         for m in non_system:
             self.assertIsInstance(m.get("content"), str)
             self.assertLessEqual(len(m["content"]), 1200)

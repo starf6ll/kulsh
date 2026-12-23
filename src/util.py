@@ -1318,6 +1318,54 @@ def wants_reference_image(text: str | None) -> bool:
     return bool(REFERENCE_INTENT_PATTERN.search(text))
 
 
+_VIDEO_NOUN = r'(?:видео\w*|видос\w*|ролик\w*|клип\w*|видеоролик\w*|video)'
+_VIDEO_VERB = (r'(?:сделай\w*|создай\w*|сгенерируй\w*|запили\w*|запиши\w*|сними\w*|скинь\w*|'
+               r'пришли\w*|давай\w*|хочу\w*|нужн\w*|можешь|сможешь|оживи\w*|анимир\w*|'
+               r'нарисуй\w*|generate|make|create)')
+VIDEO_INTENT_PATTERN = re.compile(
+    rf'(?i)(?:{_VIDEO_VERB}[^.!?\n]{{0,60}}?{_VIDEO_NOUN}|{_VIDEO_NOUN}[^.!?\n]{{0,60}}?{_VIDEO_VERB})'
+)
+
+
+def wants_video(text: str | None) -> bool:
+    """Явно ли пользователь просит сделать/сгенерировать видео."""
+    if not text:
+        return False
+    return bool(VIDEO_INTENT_PATTERN.search(text))
+
+
+GENERIC_MEDIA_PROMPT_RE = re.compile(
+    r'(?i)(?:по\s+(?:твоему|своему|моему|собственному)\s+промпт|придумай\s+сам|'
+    r'на\s+(?:тво[её]|сво[её])\s+усмотрени|что[- ]нибудь\s+(?:крут|интересн|классн)|'
+    r'люб(?:ой|ое|ую)\s+(?:видос|видео|ролик|клип)|surprise\s+me|anything\s+cool|whatever)'
+)
+
+
+def is_generic_media_prompt(text: str | None) -> bool:
+    """Является ли prompt заглушкой вроде «крутой видос по твоему промпту»."""
+    return bool(text and GENERIC_MEDIA_PROMPT_RE.search(text))
+
+
+def split_plain_marker_prompt(rest: str) -> tuple[str, str]:
+    """Для ответов вида «!video мопс говорит...» без JSON: (prompt, after)."""
+    raw = (rest or "").strip()
+    if not raw:
+        return "", ""
+    raw = re.sub(r'^```[a-zA-Z0-9_-]*\s*', '', raw)
+    raw = re.sub(r'\s*```$', '', raw)
+    sep = re.search(r'!separate\b', raw, re.IGNORECASE)
+    if sep:
+        prompt_part = raw[:sep.start()].strip()
+        after = raw[sep.end():].strip()
+    else:
+        parts = re.split(r'\n\s*\n', raw, maxsplit=1)
+        prompt_part = parts[0].strip()
+        after = parts[1].strip() if len(parts) > 1 else ""
+    prompt_part = re.sub(r'^(?:prompt|промпт)\s*[:\-]\s*', '', prompt_part, flags=re.IGNORECASE)
+    prompt_part = re.sub(r'\s+', ' ', prompt_part).strip().strip('"\'`')
+    return prompt_part, after
+
+
 _TELL_START = re.compile(r'!tell\b', re.IGNORECASE)
 
 # Плейсхолдеры, которые модель пишет, когда просто объясняет утилиту вместо
