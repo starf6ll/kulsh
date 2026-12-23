@@ -1262,6 +1262,25 @@ def wants_drawing(text: str, has_draw_context: bool = False) -> bool:
     return bool(has_draw_context and REDO_INTENT_PATTERN.search(text))
 
 
+REFERENCE_INTENT_PATTERN = re.compile(
+    r'(?i)(?:перерису|переделай|переделать|измени|изменить|отредакт|обнови|поправ|дорису|'
+    r'добав|убери|замени|в стиле|по этой|по этому|по фото|с этого|с этой|из этого|из этой|'
+    r'оживи|анимир|преврати|сделай из|redraw|edit|remake|based on|from this|this photo|'
+    r'this image|animate)',
+)
+
+
+def wants_reference_image(text: str | None) -> bool:
+    """Просит ли пользователь использовать/изменить приложенную картинку.
+
+    Нужно, чтобы обычная просьба «нарисуй кота» не цепляла случайное фото из
+    чата или реплая только потому, что оно рядом в истории.
+    """
+    if not text:
+        return False
+    return bool(REFERENCE_INTENT_PATTERN.search(text))
+
+
 _TELL_START = re.compile(r'!tell\b', re.IGNORECASE)
 
 # Плейсхолдеры, которые модель пишет, когда просто объясняет утилиту вместо

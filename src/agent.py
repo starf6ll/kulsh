@@ -249,16 +249,26 @@ async def _send_text(platform: str, chat_id: int, text: str, *, dm: bool = False
 async def _send_photo(platform: str, chat_id: int, png: bytes, caption: str = "",
                       *, dm: bool = False) -> bool:
     from src.image_gen import image_extension
+    from src.util import add_media_history
     ext = image_extension(png)
     try:
         if platform == "tg":
             import io
             from telebot.types import InputFile
             from src.telegram import tg_bot
-            await tg_bot.send_photo(
+            sent = await tg_bot.send_photo(
                 int(chat_id), InputFile(io.BytesIO(png), file_name=f"drawing{ext}"),
                 caption=(caption or "")[:1000],
             )
+            try:
+                sizes = getattr(sent, "photo", None) or []
+                add_media_history(
+                    f"tg_{chat_id}", None, "photo", "Кульш",
+                    file_id=getattr(sizes[-1], "file_id", None) if sizes else None,
+                    caption=(caption or "")[:200], message_id=getattr(sent, "message_id", None),
+                )
+            except Exception:
+                pass
             return True
         if platform == "ds":
             import io
@@ -267,12 +277,20 @@ async def _send_photo(platform: str, chat_id: int, png: bytes, caption: str = ""
             file = discord.File(fp=io.BytesIO(png), filename=f"drawing{ext}")
             if dm:
                 user = ds_bot.get_user(int(chat_id)) or await ds_bot.fetch_user(int(chat_id))
-                await user.send(content=(caption or "")[:1900] or None, file=file)
+                sent = await user.send(content=(caption or "")[:1900] or None, file=file)
             else:
                 channel = ds_bot.get_channel(int(chat_id))
                 if channel is None:
                     channel = await ds_bot.fetch_channel(int(chat_id))
-                await channel.send(content=(caption or "")[:1900] or None, file=file)
+                sent = await channel.send(content=(caption or "")[:1900] or None, file=file)
+            try:
+                atts = getattr(sent, "attachments", []) or []
+                add_media_history(
+                    f"ds_{chat_id}", getattr(atts[0], "url", None) if atts else None, "photo", "Кульш",
+                    caption=(caption or "")[:200], message_id=getattr(sent, "id", None),
+                )
+            except Exception:
+                pass
             return True
     except Exception as exc:
         logger.info(f"agent photo {platform}:{chat_id} failed: {type(exc).__name__}: {exc}")
@@ -409,16 +427,28 @@ async def deliver_message(platform: str, chat_id: int, text: str, *, user_id: in
             ok = await _send_text(platform, chat_id, segment, dm=dm) and ok
 
     caption = _clean(after or "")
+    image_bytes: bytes | None = None
     if video_spec is not None:
         video = await _outgoing_video(platform, chat_id, user_id, video_spec)
         if video:
             ok = await _send_video(platform, chat_id, video, caption, dm=dm) and ok
     elif spec is not None:
-        png = await _outgoing_image(platform, chat_id, user_id, spec, before or text)
-        if png:
-            ok = await _send_photo(platform, chat_id, png, caption, dm=dm) and ok
+        image_bytes = await _outgoing_image(platform, chat_id, user_id, spec, before or text)
     elif draw_png:
-        ok = await _send_photo(platform, chat_id, draw_png, caption, dm=dm) and ok
+        image_bytes = draw_png
+    if image_bytes is not None:
+        # Даём текстовой модели увидеть реальный результат и поправить подпись.
+        if caption:
+            try:
+                from src.ai import ask_image_caption
+                new_caption = await ask_image_caption(
+                    platform, chat_id, user_id, image_bytes, caption, (text or before)[:500] or caption,
+                )
+                if new_caption.strip():
+                    caption = _clean(new_caption)
+            except Exception as exc:
+                logger.info(f"agent image caption {platform}:{chat_id}: {exc}")
+        ok = await _send_photo(platform, chat_id, image_bytes, caption, dm=dm) and ok
     return ok
 
 

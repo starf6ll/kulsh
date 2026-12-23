@@ -50,6 +50,7 @@ from src.billing import charge_balance, get_balance, has_balance_for_paid
 from src.image_gen import (
     IMAGE_DAILY_LIMIT,
     IMAGE_MODELS,
+    image_mime_for,
     image_remaining,
     normalize_image_choice,
 )
@@ -60,19 +61,26 @@ from src.image_gen import (
 IMAGE_SKILL_TEMPLATE = (
     "• !image — генерация или редактирование картинки. {status} {choice}\n"
     "  Формат: !image\\n```json\\n"
-    "{{\"prompt\":\"что нарисовать\",\"aspect_ratio\":\"1:1\",\"edit\":false}}\\n```\n"
-    "  aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4. Для правки уже существующей картинки поставь "
-    "\"edit\": true и опиши изменения; референсы из сообщения уйдут сами. Текст до блока — отдельными "
-    "сообщениями, сразу после — подпись к картинке, дальше — после !separate. Маркер не виден. "
-    "Модель и провайдера не называй.\n"
+    "{{\"prompt\":\"самодостаточное описание всей сцены\",\"aspect_ratio\":\"1:1\",\"edit\":false}}\\n```\n"
+    "  aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4. prompt — полное описание картинки своими словами "
+    "(объекты, фон, композиция, стиль, цвета): модель картинок НЕ видит чат и историю, поэтому "
+    "не пиши «как на фото», «то же самое», «как выше» — опиши всё заново. "
+    "Обычно edit: false — новая картинка с нуля строго по prompt, без чужих фото и прошлых картинок. "
+    "edit: true ставь ТОЛЬКО если пользователь прямо просит изменить/перерисовать приложенную к этому "
+    "сообщению (или к реплаю) картинку либо свою прошлую сгенерированную; тогда опиши, что изменить. "
+    "Если просят «нарисуй что-нибудь/придумай сам» — edit: false и придумай сцену сам. "
+    "Текст до блока — отдельными сообщениями, сразу после — подпись к картинке, дальше — после !separate. "
+    "Маркер не виден. Модель и провайдера не называй.\n"
 )
 
 VIDEO_SKILL = (
     "• !video — сгенерировать видео. Формат: !video\\n```json\\n"
     "{\"prompt\":\"что происходит в видео\",\"seconds\":5,\"aspect_ratio\":\"16:9\",\"input_image\":false}"
     "\\n```\n"
-    "  seconds: 5 или 10 (у Grok 6 или 10); aspect_ratio: 16:9 или 9:16. input_image: true — "
-    "приложить картинку из сообщения или реплая как первый кадр (поддерживает Grok). "
+    "  prompt — полное самодостаточное описание ролика: модель видео не видит чат. "
+    "seconds: 5 или 10 (у Grok 6 или 10); aspect_ratio: 16:9 или 9:16. input_image: true — "
+    "приложить картинку из этого сообщения или реплая как первый кадр (поддерживает Grok); "
+    "не ставь true, если картинки нет или это новое видео с нуля. "
     "Модель берётся из настроек пользователя, не указывай её без просьбы. "
     "Текст до блока — отдельными сообщениями, сразу после — подпись к видео, дальше — после !separate. "
     "Видео — только через !video, не описывай его словами. Если просят ролик/анимацию — это !video.\n"
@@ -1143,17 +1151,29 @@ async def ask_ai_async(
         for i, msg in enumerate(messages):
             role = msg["role"] if msg["role"] in ("user", "model") else "user"
             parts: list[dict[str, Any]] = [{"text": msg["text"]}]
-            if image_bytes_list and i == len(messages) - 1 and role == "user":
+            # Картинки прикрепляем к последней реплике истории только если
+            # отдельного prompt нет; иначе они уйдут вместе с prompt ниже.
+            if not prompt and i == len(messages) - 1 and role == "user":
+                if image_bytes_list:
+                    mime_list = image_mime_list or ["image/jpeg"] * len(image_bytes_list)
+                    for ib, mm in zip(image_bytes_list, mime_list):
+                        enc, _ = image_bytes_to_base64(ib, mm)
+                        parts.append({"inline_data": {"mime_type": mm, "data": enc}})
+                elif image_bytes:
+                    enc, _ = image_bytes_to_base64(image_bytes, image_mime)
+                    parts.append({"inline_data": {"mime_type": image_mime, "data": enc}})
+            contents.append({"role": role, "parts": parts})
+        if prompt:
+            prompt_parts: list[dict[str, Any]] = [{"text": prompt}]
+            if image_bytes_list:
                 mime_list = image_mime_list or ["image/jpeg"] * len(image_bytes_list)
                 for ib, mm in zip(image_bytes_list, mime_list):
                     enc, _ = image_bytes_to_base64(ib, mm)
-                    parts.append({"inline_data": {"mime_type": mm, "data": enc}})
-            elif image_bytes and i == len(messages) - 1 and role == "user":
+                    prompt_parts.append({"inline_data": {"mime_type": mm, "data": enc}})
+            elif image_bytes:
                 enc, _ = image_bytes_to_base64(image_bytes, image_mime)
-                parts.append({"inline_data": {"mime_type": image_mime, "data": enc}})
-            contents.append({"role": role, "parts": parts})
-        if prompt:
-            contents.append({"role": "user", "parts": [{"text": prompt}]})
+                prompt_parts.append({"inline_data": {"mime_type": image_mime, "data": enc}})
+            contents.append({"role": "user", "parts": prompt_parts})
     elif prompt:
         parts2: list[dict[str, Any]] = [{"text": prompt}]
         if image_bytes_list:
@@ -1610,6 +1630,46 @@ async def ask_paint(prompt: str, platform: str, chat_id: int, user_id: int,
     raise ValueError("invalid paint specification")
 
 
+async def ask_image_caption(platform: str, chat_id: int, user_id: int, image_bytes: bytes,
+                            planned: str, user_text: str, lang: str = "ru") -> str:
+    """Показывает текстовой модели готовую картинку и просит подпись по факту.
+
+    Текстовая модель и image-модель работают в разных контекстах: первая видит
+    весь чат, вторая — только prompt. После генерации отдаём текстовой модели
+    реальный результат, чтобы подпись/комментарий совпадали с тем, что вышло.
+    """
+    if not image_bytes:
+        return ""
+    planned_s = (planned or "").strip()
+    prompt = (
+        f"Пользователь попросил: {user_text or 'нарисовать картинку'}.\n"
+        "На прикреплённой картинке — то, что реально получилось после генерации. "
+        "Посмотри на неё и напиши короткую живую подпись к ней в своём стиле, по факту того, "
+        "что нарисовано. "
+    )
+    if planned_s:
+        prompt += (
+            f"Твой черновик подписи был: «{planned_s}». "
+            "Поправь его, если он не совпадает с картинкой, или сохрани смысл, если совпадает.\n"
+        )
+    prompt += (
+        "1-2 короткие реплики. Первая — подпись под картинкой, вторая (если нужна) — после неё; "
+        "разделяй их !separate в одной строке. Никаких других маркеров, не рисуй ещё раз, "
+        "не пересказывай задание."
+    )
+    try:
+        answer = await ask_ai_async(
+            prompt=prompt,
+            image_bytes=image_bytes,
+            image_mime=image_mime_for(image_bytes),
+            chat_id=chat_id, user_id=user_id, platform=platform,
+        )
+    except Exception as e:
+        logger.warning(f"image caption: {e}")
+        return ""
+    return (answer or "").strip()
+
+
 # ============================================================
 # WEB SEARCH
 # ============================================================
@@ -1771,42 +1831,287 @@ async def web_search_wikipedia(query: str, max_results: int = 3) -> list[SearchH
         return []
 
 
-async def web_search(query: str, max_results: int = 6) -> list[SearchHit]:
-    """DDG + Bing параллельно; Wikipedia добивает фактами, если оба молчат."""
-    ddg_results, bing_results = await asyncio.gather(
-        web_search_ddg(query, max_results=max_results),
-        web_search_bing(query, max_results=max_results),
+_SEARCH_STOP = {
+    "как", "что", "кто", "где", "когда", "почему", "зачем", "куда", "откуда", "сколько",
+    "какой", "какая", "какое", "какие", "такой", "такая", "такое", "такие",
+    "это", "этот", "эта", "эти", "мне", "меня", "тебя", "его", "ее", "или", "для", "при",
+    "про", "без", "над", "под", "между", "скажи", "расскажи", "найди", "поищи", "пожалуйста",
+    "сейчас", "сегодня", "ли", "же", "бы", "есть", "был", "была", "было", "были", "будет",
+    "все", "вот", "там", "тут", "уже", "на", "по", "со", "во", "не", "но", "за", "из", "от",
+    "до", "то", "да", "ну", "вы", "мы", "он", "она", "они", "оно", "ты", "у", "о", "в", "с",
+    "к", "the", "a", "an", "is", "are", "was", "were", "what", "who", "when", "where", "why",
+    "how", "this", "that", "these", "those", "for", "with", "from", "about", "and", "or", "of",
+    "in", "on", "to", "please", "tell", "me", "find", "show", "today", "now",
+}
+_SEARCH_WORD_RE = re.compile(r'[0-9a-zа-яё]+', re.IGNORECASE)
+# Общие слова запроса («новости», «последние»...) не должны перебивать
+# ключевые термины («ии», «погода», «илон маск»).
+_SEARCH_GENERIC = {
+    "новости", "новость", "последние", "свежие", "сегодня", "завтра", "сейчас",
+    "лента", "обзор", "итоги", "сводка", "онлайн", "news", "latest",
+}
+
+
+def _norm_search_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', (text or "").casefold().replace("ё", "е")).strip()
+
+
+def _search_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    for word in _SEARCH_WORD_RE.findall(_norm_search_text(query)):
+        if len(word) < 2 or word in _SEARCH_STOP:
+            continue
+        if word not in terms:
+            terms.append(word)
+    return terms
+
+
+def _simplify_search_query(query: str) -> str:
+    words = re.findall(r'[0-9a-zA-Zа-яёА-ЯЁ]+', query or "")
+    keep = [w for w in words if _norm_search_text(w) not in _SEARCH_STOP]
+    return " ".join(keep).strip()
+
+
+def _term_weight(term: str, text: str) -> float:
+    if not term or not text:
+        return 0.0
+    if len(term) <= 3:
+        # Короткие термины (ИИ, AI, OS) — только целым словом, иначе «ии»
+        # находится внутри «России» и «события».
+        if re.search(rf'(?<![0-9a-zа-я]){re.escape(term)}(?![0-9a-zа-я])', text):
+            return 1.0
+        return 0.0
+    if term in text:
+        return 1.0
+    stem = term[:5]
+    if stem in text:
+        return 0.6
+    return 0.0
+
+
+def _host_key(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _canonical_url(url: str) -> str:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = p.path.rstrip("/")
+        return f"{host}{path}?{p.query}" if p.query else f"{host}{path}"
+    except Exception:
+        return (url or "").strip().lower()
+
+
+def _relevance_score(hit: SearchHit, terms: list[str], phrase: str) -> float:
+    title = _norm_search_text(hit.get("title", ""))
+    snippet = _norm_search_text(hit.get("snippet", ""))
+    url = _norm_search_text(hit.get("url", ""))
+    score = 0.0
+    for term in terms:
+        mult = 0.25 if term in _SEARCH_GENERIC else 1.0
+        score += mult * 4.5 * _term_weight(term, title)
+        score += mult * 2.0 * _term_weight(term, snippet)
+        if _term_weight(term, url):
+            score += 0.4 * mult
+    if phrase and len(phrase) >= 4:
+        if phrase in title:
+            score += 6.0
+        elif phrase in snippet:
+            score += 2.5
+    if len(snippet) < 20:
+        score -= 0.5
+    return score
+
+
+def _dedupe_hits(hits: list[SearchHit]) -> list[SearchHit]:
+    out: list[SearchHit] = []
+    by_url: dict[str, SearchHit] = {}
+    seen_titles: set[str] = set()
+    for r in hits:
+        url = (r.get("url") or "").strip()
+        title = html.unescape((r.get("title") or "").strip())
+        snippet = html.unescape((r.get("snippet") or "").strip())
+        if not url or not title:
+            continue
+        key = _canonical_url(url)
+        title_key = re.sub(r'[^0-9a-zа-яе]+', '', _norm_search_text(title))[:80]
+        if key in by_url:
+            prev = by_url[key]
+            if len(snippet) > len(prev.get("snippet", "")):
+                prev["snippet"] = snippet
+            continue
+        if title_key and title_key in seen_titles:
+            continue
+        seen_titles.add(title_key)
+        hit: SearchHit = {"title": title, "url": url, "snippet": snippet}
+        if r.get("source"):
+            hit["source"] = str(r.get("source"))
+        by_url[key] = hit
+        out.append(hit)
+    return out
+
+
+def _rank_search_hits(hits: list[SearchHit], query: str, max_results: int) -> list[SearchHit]:
+    terms = _search_terms(query)
+    phrase = _norm_search_text(query).strip(' ?!.,')
+    ranked = sorted(hits, key=lambda h: _relevance_score(h, terms, phrase), reverse=True)
+    selected: list[SearchHit] = []
+    per_domain: dict[str, int] = {}
+    rest: list[SearchHit] = []
+    for hit in ranked:
+        dom = _host_key(hit.get("url", ""))
+        if per_domain.get(dom, 0) >= 2:
+            rest.append(hit)
+            continue
+        selected.append(hit)
+        per_domain[dom] = per_domain.get(dom, 0) + 1
+        if len(selected) >= max_results:
+            break
+    if len(selected) < max_results:
+        selected.extend(rest[: max_results - len(selected)])
+    return selected
+
+
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?…])\s+|\n+')
+
+
+def _best_excerpt(text: str, terms: list[str], max_len: int = 700) -> str:
+    if not text:
+        return ""
+    sentences: list[tuple[float, int, str]] = []
+    for raw in _SENTENCE_SPLIT_RE.split(text):
+        sent = re.sub(r'\s+', ' ', raw).strip()
+        if len(sent) < 40 or len(sent) > 600:
+            continue
+        low = _norm_search_text(sent)
+        if any(bad in low for bad in ("cookie", "javascript", "подписывайтесь", "реклама",
+                                      "все права защищены")):
+            continue
+        score = sum(_term_weight(t, low) for t in terms)
+        if score > 0:
+            sentences.append((score, len(sentences), sent))
+    if not sentences:
+        first = re.sub(r'\s+', ' ', text).strip()
+        return first[:max_len]
+    top = sorted(sentences, key=lambda x: (-x[0], x[1]))[:3]
+    top.sort(key=lambda x: x[1])
+    return " ".join(s for _, _, s in top)[:max_len]
+
+
+async def _enrich_results_with_pages(results: list[SearchHit], terms: list[str], limit: int = 4) -> None:
+    """Подтягивает с top-страниц наиболее релевантные фрагменты текста."""
+    async def one(hit: SearchHit) -> None:
+        url = hit.get("url") or ""
+        if not url.startswith(("http://", "https://")):
+            return
+        if "news.google.com/rss/articles" in url:
+            return
+        try:
+            page = await asyncio.wait_for(fetch_page_text(url, max_chars=5000), timeout=12)
+        except Exception:
+            return
+        if not page:
+            return
+        excerpt = _best_excerpt(page.get("text", ""), terms, 700)
+        if excerpt and len(excerpt) >= 50:
+            hit["excerpt"] = excerpt
+    await asyncio.gather(*(one(h) for h in results[:limit]), return_exceptions=True)
+
+
+async def web_search_google_news(query: str, max_results: int = 5) -> list[SearchHit]:
+    """Google News RSS — свежие новости и события как дополнительный источник."""
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "ru,en;q=0.8"}
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(
+                "https://news.google.com/rss/search",
+                params={"q": query, "hl": "ru", "gl": "RU", "ceid": "RU:ru"},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    logger.debug(f"gnews search: HTTP {resp.status}")
+                    return []
+                page = await resp.text()
+    except Exception as e:
+        logger.debug(f"gnews search err: {e}")
+        return []
+    out: list[SearchHit] = []
+    for item in _BING_RSS_RE.findall(page):
+        title_m = re.search(r"<title>(.*?)</title>", item, re.DOTALL)
+        link_m = re.search(r"<link>(.*?)</link>", item, re.DOTALL)
+        desc_m = re.search(r"<description>(.*?)</description>", item, re.DOTALL)
+        if not title_m or not link_m:
+            continue
+        hit = _hit(title_m.group(1), html.unescape(link_m.group(1).strip()),
+                    desc_m.group(1) if desc_m else "")
+        if hit["url"] and hit["title"]:
+            out.append(hit)
+        if len(out) >= max_results:
+            break
+    return out
+
+
+async def _search_sources(query: str, per_source: int) -> list[SearchHit]:
+    ddg, bing, news, wiki = await asyncio.gather(
+        web_search_ddg(query, max_results=per_source),
+        web_search_bing(query, max_results=per_source),
+        web_search_google_news(query, max_results=max(3, per_source // 2)),
+        web_search_wikipedia(query, max_results=3),
         return_exceptions=True,
     )
-    pool: list[SearchHit] = []
-    seen: set[str] = set()
-    for chunk in (ddg_results, bing_results):
+    out: list[SearchHit] = []
+    for name, chunk in (("ddg", ddg), ("bing", bing), ("news", news), ("wiki", wiki)):
         if not isinstance(chunk, list):
             continue
         for r in chunk:
-            url = r.get("url") or ""
-            if url and url not in seen:
-                seen.add(url)
-                pool.append(r)
-    if len(pool) < max_results:
-        wiki_results = await web_search_wikipedia(query, max_results=max_results)
-        for r in wiki_results:
-            url = r.get("url") or ""
-            if url and url not in seen:
-                seen.add(url)
-                pool.append(r)
-                if len(pool) >= max_results:
-                    break
-    return pool[:max_results]
+            if isinstance(r, dict) and r.get("url") and r.get("title"):
+                item = dict(r)
+                item.setdefault("source", name)
+                out.append(item)
+    return out
 
 
-def format_search_results(results: list[SearchHit], max_chars: int = 4000) -> str:
+async def web_search(query: str, max_results: int = 6) -> list[SearchHit]:
+    """Глубокий поиск: DDG + Bing + Google News + Wikipedia, дедуп,
+    ранжирование по релевантности и выдержки с top-страниц."""
+    query = re.sub(r'\s+', ' ', (query or "")).strip()
+    if not query:
+        return []
+    per_source = max(10, min(16, max_results * 2))
+    raw = await _search_sources(query, per_source)
+    pool = _dedupe_hits(raw)
+    simplified = _simplify_search_query(query)
+    if (simplified and _norm_search_text(simplified) != _norm_search_text(query)
+            and (len(pool) < max_results * 2 or len(query.split()) >= 4)):
+        raw += await _search_sources(simplified, per_source)
+        pool = _dedupe_hits(raw)
+    ranked = _rank_search_hits(pool, query, max_results)
+    terms = _search_terms(query) or [w for w in _SEARCH_WORD_RE.findall(_norm_search_text(query))
+                                     if len(w) >= 2]
+    if terms:
+        await _enrich_results_with_pages(ranked, terms, limit=min(4, len(ranked)))
+    return ranked
+
+
+def format_search_results(results: list[SearchHit], max_chars: int = 6000) -> str:
     lines: list[str] = []
     for i, r in enumerate(results, 1):
         t = (r.get("title") or "").strip()
         u = (r.get("url") or "").strip()
         s = (r.get("snippet") or "").strip()
-        block = f"[{i}] {t}\nURL: {u}\n{s}"
+        ex = (r.get("excerpt") or "").strip()
+        block = f"[{i}] {t}\nURL: {u}"
+        if s:
+            block += f"\n{s}"
+        if ex:
+            block += f"\nФрагмент со страницы: {ex}"
         lines.append(block)
     joined = "\n\n".join(lines)
     return joined[:max_chars]

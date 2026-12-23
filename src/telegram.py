@@ -23,6 +23,7 @@ from src import admin_panel
 from src import agent
 from src.loops import send_donation_alert
 from src.ai import (
+    ask_image_caption,
     extract_search_marker,
     extract_page_marker,
     extract_urls,
@@ -122,7 +123,9 @@ from src.util import (
     tr,
     tg_msg,
     wants_drawing,
+    wants_reference_image,
     add_bot_memory,
+    add_media_history,
     add_donation,
     chat_media_history,
     chat_memories,
@@ -1860,13 +1863,9 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
         answer_raw = ""
         use_image = bool(video_spec.get("edit") or video_spec.get("input_image"))
         refs: list[bytes] = list(user_images or []) if use_image else []
-        if use_image:
-            try:
-                last_bytes, last_kind, _last_vid = await _media().fetch_last_media_tg(chat_id)
-                if last_bytes and last_kind in ("photo", "video", "animation"):
-                    refs.append(last_bytes)
-            except Exception as e:
-                logger.warning(f"tg video ref: {e}")
+        if use_image and not refs:
+            # только своя недавняя картинка, не чужое фото из истории чата
+            refs = recent_generated_images(f"tg_{chat_id}", 1)
         refs = dedupe_refs(refs, 1) if refs else []
         _schedule_video_tg(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang)
 
@@ -1877,15 +1876,14 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
         if image_spec is not None:
             await _send_early(image_before)
             answer_raw = ""
-            refs = list(user_images or [])
+            # Референсы — ТОЛЬКО при edit=true: вложение/реплай этого
+            # сообщения или своя недавняя картинка. Никаких чужих фото из
+            # истории чата и «последнего медиа» для обычной генерации.
+            refs: list[bytes] = []
             if image_spec.get("edit"):
-                try:
-                    last_bytes, last_kind, _last_id = await _media().fetch_last_media_tg(chat_id)
-                    if last_bytes and last_kind in ("photo", "video", "animation"):
-                        refs.append(last_bytes)
-                except Exception as e:
-                    logger.warning(f"tg image edit ref: {e}")
-                refs.extend(recent_generated_images(f"tg_{chat_id}", 4))
+                refs = list(user_images or [])
+                if not refs:
+                    refs = recent_generated_images(f"tg_{chat_id}", 4)
             refs = dedupe_refs(refs, 4)
             from src.image_gen import generate_for_user, image_can_generate
             image_choice = cfg.get("image_model", "auto")
@@ -1931,7 +1929,7 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                     from src.ai import ask_paint
                     manual_raw = await ask_paint(orig_user_text or str(image_spec.get("prompt", "")),
                                                  "tg", chat_id, user_id,
-                                                 reference_image=(user_images[0] if user_images else None),
+                                                 reference_image=(refs[0] if refs else None),
                                                  effort=effort)
                     mres = await process_drawing(manual_raw or "")
                     if mres.png is not None:
@@ -1956,7 +1954,7 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                     answer_raw = ""
                     from src.ai import ask_paint
                     paint_raw = await ask_paint(orig_user_text or "нарисуй картинку", "tg", chat_id, user_id,
-                                                reference_image=(user_images[0] if user_images else None),
+                                                reference_image=(user_images[0] if (user_images and wants_reference_image(orig_user_text)) else None),
                                                 effort=effort)
                     res = await process_drawing(paint_raw)
                 else:
@@ -1978,14 +1976,9 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
         if early_text and len(early_text) <= 220:
             await _send_early(early_text)
             answer_raw = ""
-        reference = user_images[0] if user_images else (recent_draws[0] if recent_draws else None)
-        if reference is None:
-            try:
-                last_bytes, last_kind, _ = await _media().fetch_last_media_tg(chat_id)
-                if last_bytes and last_kind in ("photo", "video", "animation"):
-                    reference = last_bytes
-            except Exception as e:
-                logger.warning(f"tg forced draw ref: {e}")
+        reference = None
+        if wants_reference_image(orig_user_text):
+            reference = user_images[0] if user_images else (recent_draws[0] if recent_draws else None)
         try:
             from src.ai import ask_paint
             from src.image_gen import generate_for_user, image_can_generate
@@ -2148,6 +2141,19 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
         await _send_seg(seg, i)
 
     if draw_png is not None:
+        draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
+        # Текстовая модель должна увидеть, что реально получилось, прежде чем
+        # подписывать картинку: черновик подписи мог не совпасть с результатом.
+        if draw_bytes and (draw_after or "").strip():
+            try:
+                new_after = await ask_image_caption(
+                    "tg", chat_id, user_id, draw_bytes, draw_after, orig_user_text, lang,
+                )
+            except Exception as e:
+                logger.warning(f"tg image caption: {e}")
+                new_after = ""
+            if new_after.strip():
+                draw_after = new_after
         after_segments, _after_markers = process_ai_response(draw_after, separate_enabled=separate_enabled)
         caption = ""
         if after_segments:
@@ -2157,7 +2163,6 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                 caption = strip_chat_punctuation(caption)
             caption = caption[:1024]
         try:
-            draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
             ext = image_extension(draw_bytes) if draw_bytes else ".png"
             sent_photo = await tg_bot.send_photo(
                 chat_id, InputFile(draw_png, file_name=f"drawing{ext}"),
@@ -2170,6 +2175,18 @@ async def send_tg_ai_response(message: types.Message, chat_id: int, user_id: int
                     f"tg_{chat_id}", draw_bytes, "image/png",
                     getattr(sent_photo, "message_id", None),
                 )
+            # Свои картинки тоже попадают в историю медиа — чтобы модель видела
+            # их наравне с чужими (ответы, !recall_media, контекст).
+            try:
+                photo_sizes = getattr(sent_photo, "photo", None) or []
+                own_file_id = getattr(photo_sizes[-1], "file_id", None) if photo_sizes else None
+                add_media_history(
+                    f"tg_{chat_id}", None, "photo", "Кульш",
+                    file_id=own_file_id, caption=caption[:200],
+                    message_id=getattr(sent_photo, "message_id", None),
+                )
+            except Exception as e:
+                logger.debug(f"tg own image history: {e}")
         except Exception as e:
             logger.error(f"tg draw send: {e}")
         for j, seg in enumerate(after_segments[1:], start=1):

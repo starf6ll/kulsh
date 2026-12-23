@@ -915,11 +915,9 @@ async def handle_tg_text(message: types.Message) -> None:
                 logger.warning(f"reply media download: {e}")
             if ref_bytes is None and parent_media_id is not None:
                 ref_bytes, ref_kind = await fetch_media_by_id_tg(chat_id, parent_media_id)
-        if ref_bytes is None and wants_drawing(text):
-            try:
-                ref_bytes, ref_kind, _ = await fetch_last_media_tg(chat_id)
-            except Exception as e:
-                logger.warning(f"last media for draw: {e}")
+        # НЕ подтягиваем «последнее медиа чата» на любой запрос нарисовать:
+        # иначе случайное старое фото уходит в генерацию вместо новой картинки
+        # по промпту. Референс — только вложение/реплай этого сообщения.
 
         messages = memory_to_messages(get_chat_memory(chat_key))
         is_private = message.chat.type == "private"

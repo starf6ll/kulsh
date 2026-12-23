@@ -17,6 +17,7 @@ import discord
 from discord import app_commands
 
 from src.ai import (
+    ask_image_caption,
     extract_search_marker,
     extract_page_marker,
     extract_urls,
@@ -121,6 +122,8 @@ from src.util import (
     strip_chat_punctuation,
     tr,
     wants_drawing,
+    wants_reference_image,
+    add_media_history,
     DRAW_EFFORTS,
     draw_effort_label,
     AUTHORIZED_UPDATERS,
@@ -711,13 +714,9 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         answer_raw = ""
         use_image = bool(video_spec.get("edit") or video_spec.get("input_image"))
         refs: list[bytes] = list(user_images or []) if use_image else []
-        if use_image:
-            try:
-                last_bytes, last_kind, _last_vid = await fetch_last_media_ds(chat_id)
-                if last_bytes and last_kind in ("photo", "video", "animation"):
-                    refs.append(last_bytes)
-            except Exception as e:
-                logger.warning(f"ds video ref: {e}")
+        if use_image and not refs:
+            # только своя недавняя картинка, не чужое фото из истории чата
+            refs = recent_generated_images(f"ds_{chat_id}", 1)
         refs = dedupe_refs(refs, 1) if refs else []
         _schedule_video_ds(message, chat_id, user_id, video_spec, refs, video_after, cfg, lang)
 
@@ -726,15 +725,14 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         if image_spec is not None:
             await _send_early(image_before)
             answer_raw = ""
-            refs = list(user_images or [])
+            # Референсы — ТОЛЬКО при edit=true: вложение/реплай этого
+            # сообщения или своя недавняя картинка. Чужие фото из истории
+            # чата в обычную генерацию не попадают.
+            refs: list[bytes] = []
             if image_spec.get("edit"):
-                try:
-                    last_bytes, last_kind, _last_id = await fetch_last_media_ds(chat_id)
-                    if last_bytes and last_kind in ("photo", "video", "animation"):
-                        refs.append(last_bytes)
-                except Exception as e:
-                    logger.warning(f"ds image edit ref: {e}")
-                refs.extend(recent_generated_images(f"ds_{chat_id}", 4))
+                refs = list(user_images or [])
+                if not refs:
+                    refs = recent_generated_images(f"ds_{chat_id}", 4)
             refs = dedupe_refs(refs, 4)
             from src.image_gen import generate_for_user, image_can_generate
             image_choice = cfg.get("image_model", "auto")
@@ -774,7 +772,7 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                     from src.ai import ask_paint
                     manual_raw = await ask_paint(orig_user_text or str(image_spec.get("prompt", "")),
                                                  "ds", chat_id, user_id,
-                                                 reference_image=(user_images[0] if user_images else None),
+                                                 reference_image=(refs[0] if refs else None),
                                                  effort=effort)
                     mres = await process_drawing(manual_raw or "")
                     if mres.png is not None:
@@ -797,7 +795,7 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                     answer_raw = ""
                     from src.ai import ask_paint
                     paint_raw = await ask_paint(orig_user_text or "нарисуй картинку", "ds", chat_id, user_id,
-                                                reference_image=(user_images[0] if user_images else None),
+                                                reference_image=(user_images[0] if (user_images and wants_reference_image(orig_user_text)) else None),
                                                 effort=effort)
                     res = await process_drawing(paint_raw)
                 else:
@@ -817,14 +815,9 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         if early_text and len(early_text) <= 220:
             await _send_early(early_text)
             answer_raw = ""
-        reference = user_images[0] if user_images else (recent_draws[0] if recent_draws else None)
-        if reference is None:
-            try:
-                last_bytes, last_kind, _ = await fetch_last_media_ds(chat_id)
-                if last_bytes and last_kind in ("photo", "video", "animation"):
-                    reference = last_bytes
-            except Exception as e:
-                logger.warning(f"ds forced draw ref: {e}")
+        reference = None
+        if wants_reference_image(orig_user_text):
+            reference = user_images[0] if user_images else (recent_draws[0] if recent_draws else None)
         try:
             from src.ai import ask_paint
             from src.image_gen import generate_for_user, image_can_generate
@@ -1041,6 +1034,18 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
         await _send_seg(seg, i)
 
     if draw_png is not None:
+        draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
+        # Текстовая модель видит реальный результат до того, как подписать его.
+        if draw_bytes and (draw_after or "").strip():
+            try:
+                new_after = await ask_image_caption(
+                    "ds", chat_id, user_id, draw_bytes, draw_after, orig_user_text, lang,
+                )
+            except Exception as e:
+                logger.warning(f"ds image caption: {e}")
+                new_after = ""
+            if new_after.strip():
+                draw_after = new_after
         after_segments, _after_markers = process_ai_response(draw_after, separate_enabled=separate_enabled)
         caption = ""
         if after_segments:
@@ -1050,13 +1055,22 @@ async def send_ds_ai_response(message: discord.Message, chat_id: int, user_id: i
                 caption = strip_chat_punctuation(caption)
             caption = caption[:1990]
         try:
-            draw_bytes = draw_png.getvalue() if hasattr(draw_png, "getvalue") else None
             ext = image_extension(draw_bytes) if draw_bytes else ".png"
             sent_photo = await message.reply(file=discord.File(fp=draw_png, filename=f"drawing{ext}"), content=caption or None)
             sent_flag[0] = True
             add_bot_memory(f"ds_{chat_id}", "[нарисовал картинку]" + (f" {caption}" if caption else ""))
             if draw_generated and draw_bytes:
                 remember_generated_image(f"ds_{chat_id}", draw_bytes, "image/png", getattr(sent_photo, "id", None))
+            # Свои картинки — в историю медиа, чтобы модель видела их тоже.
+            try:
+                atts = getattr(sent_photo, "attachments", []) or []
+                url = getattr(atts[0], "url", None) if atts else None
+                add_media_history(
+                    f"ds_{chat_id}", url, "photo", "Кульш",
+                    caption=caption[:200], message_id=getattr(sent_photo, "id", None),
+                )
+            except Exception as e:
+                logger.debug(f"ds own image history: {e}")
         except Exception as e:
             logger.error(f"ds draw send: {e}")
         for j, seg in enumerate(after_segments[1:], start=1):

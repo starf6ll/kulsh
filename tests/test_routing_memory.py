@@ -798,5 +798,138 @@ class RelayMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("держи", after)
 
 
+class ImageFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_tg_image(self, answer: str, user_images=None, user_text="нарисуй город",
+                            caption_reply="нарисовал что получилось"):
+        from types import SimpleNamespace
+        from src import telegram, image_gen, util
+        chat_id = -992001
+        user_id = 1
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+        photos: list[tuple] = []
+
+        async def fake_send_photo(*args, **kwargs):
+            photos.append((args, kwargs))
+            return SimpleNamespace(photo=[SimpleNamespace(file_id="OWN_FID")], message_id=77)
+
+        bot = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)),
+            edit_message_text=AsyncMock(),
+            delete_message=AsyncMock(),
+            send_photo=AsyncMock(side_effect=fake_send_photo),
+            send_chat_action=AsyncMock(),
+        )
+        msg = SimpleNamespace(
+            message_id=10, text=user_text, caption=None,
+            chat=SimpleNamespace(id=chat_id, type="private"),
+            reply_to_message=None,
+            from_user=SimpleNamespace(id=user_id, full_name="Test", username="test", is_bot=False),
+        )
+        util.get_chat_memory(f"tg_{chat_id}").clear()
+        util.chat_media_history[f"tg_{chat_id}"].clear()
+        with patch.object(telegram, "tg_bot", bot), \
+                patch.object(telegram, "_handle_reaction_markers", AsyncMock(return_value=(answer, []))), \
+                patch.object(telegram, "send_rich_message", AsyncMock(return_value=True)), \
+                patch.object(telegram, "send_tg_html", AsyncMock(return_value=True)), \
+                patch.object(telegram, "typing_with_delay_tg", AsyncMock()), \
+                patch.object(telegram, "InputFile", lambda *a, **kw: SimpleNamespace()), \
+                patch.object(telegram, "ask_image_caption", AsyncMock(return_value=caption_reply)) as cap, \
+                patch.object(image_gen, "generate_for_user", AsyncMock(return_value=png)) as gen, \
+                patch.object(image_gen, "image_can_generate", return_value=True):
+            await telegram.send_tg_ai_response(msg, chat_id, user_id, answer, user_text=user_text,
+                                               user_images=user_images)
+        return gen, photos, chat_id, png, cap
+
+    async def test_generate_ignores_unrelated_chat_photo(self):
+        from src import util
+        answer = ('!image\n```json\n{"prompt":"ночной киберпанк город","aspect_ratio":"16:9","edit":false}'
+                  '\n```\nвот держи')
+        gen, photos, chat_id, png, cap = await self._run_tg_image(answer, user_images=[b"OLD_PHOTO"])
+        # фото из чата/реплая не уходит в генерацию, если edit=false
+        self.assertEqual(gen.call_args.args[4], [])
+        self.assertEqual(gen.call_args.args[3]["prompt"], "ночной киберпанк город")
+        # подпись переписана текстовой моделью после просмотра результата
+        self.assertTrue(photos)
+        self.assertEqual(photos[0][1].get("caption"), "нарисовал что получилось")
+        self.assertEqual(cap.await_args.args[3], png)
+        # своя картинка попала в историю медиа
+        last = util.chat_media_history[f"tg_{chat_id}"][-1]
+        self.assertEqual(last.get("file_id"), "OWN_FID")
+
+    async def test_edit_uses_attached_photo(self):
+        answer = '!image\n```json\n{"prompt":"перерисуй в аниме","edit":true}\n```\nготово'
+        gen, photos, *_ = await self._run_tg_image(answer, user_images=[b"ATTACHED"],
+                                                   user_text="перерисуй это в аниме")
+        self.assertEqual(gen.call_args.args[4], [b"ATTACHED"])
+
+    async def test_caption_model_receives_generated_image(self):
+        from src import ai
+        captured: dict = {}
+
+        async def fake_ask(**kw):
+            captured.update(kw)
+            return "подпись по факту"
+
+        with patch.object(ai, "ask_ai_async", fake_ask):
+            out = await ai.ask_image_caption("tg", 1, 2, b"\x89PNG\r\n\x1a\ndata",
+                                             "старая подпись", "нарисуй кота", "ru")
+        self.assertEqual(out, "подпись по факту")
+        self.assertEqual(captured.get("image_bytes"), b"\x89PNG\r\n\x1a\ndata")
+        self.assertIn("старая подпись", captured.get("prompt", ""))
+
+    def test_reference_intent_detection(self):
+        from src import util
+        self.assertTrue(util.wants_reference_image("перерисуй это в аниме"))
+        self.assertTrue(util.wants_reference_image("сделай в стиле этого фото"))
+        self.assertFalse(util.wants_reference_image("нарисуй красивый закат"))
+        self.assertFalse(util.wants_reference_image("нарисуй киберпанк город"))
+
+
+class SearchRankingTests(unittest.IsolatedAsyncioTestCase):
+    def test_search_terms_and_short_word_boundary(self):
+        from src import ai
+        self.assertIn("ии", ai._search_terms("последние новости про ии"))
+        self.assertEqual(ai._term_weight("ии", "новости россии и события"), 0.0)
+        self.assertEqual(ai._term_weight("ии", "новости про ии сегодня"), 1.0)
+
+    def test_rank_puts_relevant_first(self):
+        from src import ai
+        hits = [
+            {"title": "Курс доллара", "url": "https://bank.ru/usd", "snippet": "курс валют"},
+            {"title": "Погода в Москве", "url": "https://meteo.ru/moscow", "snippet": "прогноз погоды"},
+            {"title": "Погода в Казани", "url": "https://meteo.ru/kazan", "snippet": "прогноз"},
+        ]
+        ranked = ai._rank_search_hits(hits, "погода в москве", 2)
+        self.assertEqual(ranked[0]["url"], "https://meteo.ru/moscow")
+        # один домен — не больше двух, но здесь его один результат
+        self.assertEqual(len(ranked), 2)
+
+    async def test_web_search_dedupes_and_ranks(self):
+        from src import ai
+        fake_raw = [
+            {"title": "Илон Маск — Википедия", "url": "https://ru.wikipedia.org/wiki/Маск",
+             "snippet": "Илон Маск предприниматель", "source": "wiki"},
+            {"title": "Погода в Москве", "url": "https://meteo.ru/moscow",
+             "snippet": "дождь", "source": "ddg"},
+            {"title": "Илон Маск — Википедия", "url": "https://ru.wikipedia.org/wiki/Маск/",
+             "snippet": "дубль", "source": "bing"},
+        ]
+        with patch.object(ai, "_search_sources", AsyncMock(return_value=fake_raw)), \
+                patch.object(ai, "_enrich_results_with_pages", AsyncMock()) as enrich:
+            res = await ai.web_search("илон маск", max_results=2)
+        self.assertEqual(len(res), 2)
+        self.assertIn("Илон Маск", res[0]["title"])
+        self.assertEqual([r["url"] for r in res].count("https://ru.wikipedia.org/wiki/Маск"), 1)
+        enrich.assert_awaited_once()
+
+    def test_format_search_results_includes_excerpt(self):
+        from src import ai
+        txt = ai.format_search_results(
+            [{"title": "T", "url": "https://x", "snippet": "s", "excerpt": "E"}]
+        )
+        self.assertIn("Фрагмент со страницы", txt)
+        self.assertIn("https://x", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

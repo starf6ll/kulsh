@@ -653,12 +653,8 @@ async def on_message(message: discord.Message) -> None:
                         except Exception as e:
                             logger.warning(f"ds reply media: {e}")
                         break
-            if ref_bytes is None and wants_drawing(message.content):
-                try:
-                    from src.discord_cmds import fetch_last_media_ds
-                    ref_bytes, _kind, _mid = await fetch_last_media_ds(chat_id)
-                except Exception as e:
-                    logger.warning(f"ds last media for draw: {e}")
+            # Генерация по тексту не должна внезапно превращаться в правку
+            # чужого старого фото: референс — только вложение/реплай сообщения.
             messages = memory_to_messages(get_chat_memory(f"ds_{chat_id}"))
             answer = await ask_ai_async(messages=messages, image_bytes=ref_bytes,
                                         chat_id=chat_id, user_id=user_id, platform="ds")
