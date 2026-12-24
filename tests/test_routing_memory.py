@@ -1090,6 +1090,60 @@ class UncensoredAndLogsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out2, "готово")
         self.assertEqual([(p, m) for p, m, _ in calls], [("etageone", "glm-5.3-flash-abliterated")])
 
+    def test_uncensored_trim_keeps_fresh_image_but_drops_old(self):
+        from src import ai
+        contents = [
+            {"role": "user", "parts": [{"text": "старое фото"},
+                                       {"inline_data": {"mime_type": "image/jpeg", "data": "OLD"}}]},
+            {"role": "model", "parts": [{"text": "ок"}]},
+            {"role": "user", "parts": [{"text": "[с медиа: фото]"},
+                                       {"inline_data": {"mime_type": "image/jpeg", "data": "FRESH"}}]},
+        ]
+        trimmed, _ctx = ai._trim_uncensored_payload(contents, "base", "tg", -100, 1, None)
+        self.assertEqual(trimmed[-1]["parts"][-1],
+                         {"inline_data": {"mime_type": "image/jpeg", "data": "FRESH"}})
+        old_parts = trimmed[0]["parts"]
+        self.assertTrue(all("inline_data" not in p for p in old_parts))
+
+    def test_asks_about_recent_media_detection(self):
+        from src import util
+        self.assertTrue(util.asks_about_recent_media("посмотри фото еблан"))
+        self.assertTrue(util.asks_about_recent_media("что на этом фото?"))
+        self.assertTrue(util.asks_about_recent_media("глянь скрин"))
+        self.assertTrue(util.asks_about_recent_media("что там на картинке"))
+        self.assertTrue(util.asks_about_recent_media("look at this image"))
+        self.assertFalse(util.asks_about_recent_media("подумай"))
+        self.assertFalse(util.asks_about_recent_media("нарисуй кота"))
+        self.assertFalse(util.asks_about_recent_media("расскажи анекдот"))
+        self.assertFalse(util.asks_about_recent_media("какая погода завтра"))
+
+    def test_recent_media_for_followup(self):
+        from src import util
+        chat_key = "tg_-992010"
+        util.get_chat_memory(chat_key).clear()
+        util.chat_media_history[chat_key].clear()
+        util.add_user_memory(chat_key, "TG", "Follz", "lolfall", 1,
+                             "[медиа без подписи] [с медиа: фото]", ["photo"], message_id=555)
+        util.add_media_history(chat_key, None, "photo", "Follz",
+                               file_id="fid1", caption="", message_id=555)
+        util.add_bot_memory(chat_key, "чё там у тебя")
+        util.add_user_memory(chat_key, "TG", "Follz", "lolfall", 1, "подумай", message_id=556)
+        # короткое продолжение сразу после своего фото — того же отправителя
+        hit = util.recent_media_for_followup(chat_key, "Follz", "подумай")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["message_id"], 555)
+        # чужое короткое продолжение без явной просьбы фото не подтягиваем
+        self.assertIsNone(util.recent_media_for_followup(chat_key, "Other", "подумай"))
+        # явная просьба посмотреть фото — любого отправителя
+        self.assertIsNotNone(util.recent_media_for_followup(chat_key, "Other", "посмотри фото"))
+        # далеко в истории фото больше не подмешиваем
+        for i in range(15):
+            util.add_user_memory(chat_key, "TG", "Follz", "lolfall", 1,
+                                 f"болтовня {i}", message_id=600 + i)
+        self.assertIsNone(util.recent_media_for_followup(chat_key, "Other", "посмотри фото"))
+        util.get_chat_memory(chat_key).clear()
+        util.chat_media_history[chat_key].clear()
+
     def test_discord_logs_fit_2000_limit(self):
         from src import discord_cmds
         long_tail = "\n".join(f"2026-12-24 10:00:{i:02d} | INFO | " + "x" * 200 for i in range(20))

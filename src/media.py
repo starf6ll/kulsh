@@ -332,6 +332,8 @@ from src.util import (
     user_femboy_state,
     user_looksmaxxing_state,
     wants_drawing,
+    wants_reference_image,
+    recent_media_for_followup,
 
     DONATE_URL,
     LOG_INTRO,
@@ -915,6 +917,18 @@ async def handle_tg_text(message: types.Message) -> None:
                 logger.warning(f"reply media download: {e}")
             if ref_bytes is None and parent_media_id is not None:
                 ref_bytes, ref_kind = await fetch_media_by_id_tg(chat_id, parent_media_id)
+        # «посмотри фото» без реплая и короткие продолжения сразу после своего
+        # фото («подумай», «и что там»): в текстовой памяти от фото остаётся
+        # только «[с медиа: фото]», поэтому подмешиваем байты последнего медиа.
+        # Обычную просьбу нарисовать что-то новое сюда не цепляем.
+        if ref_bytes is None and not (wants_drawing(text) and not wants_reference_image(text)):
+            recent_media = recent_media_for_followup(chat_key, display_name, text)
+            if recent_media and recent_media.get("message_id") is not None:
+                try:
+                    ref_bytes, ref_kind = await fetch_media_by_id_tg(
+                        chat_id, int(recent_media["message_id"]))
+                except Exception as e:
+                    logger.warning(f"recent media followup: {e}")
         # НЕ подтягиваем «последнее медиа чата» на любой запрос нарисовать:
         # иначе случайное старое фото уходит в генерацию вместо новой картинки
         # по промпту. Референс — только вложение/реплай этого сообщения.

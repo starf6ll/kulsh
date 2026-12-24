@@ -1088,7 +1088,9 @@ def _trim_uncensored_payload(contents: list[dict[str, Any]], base_context: str,
                              system_instruction_override: str | None,
                              ) -> tuple[list[dict[str, Any]], str]:
     """Сильнее режет контекст для моделей без цензуры: они дороже.
-    Компактный системный промпт, последние 4 реплики и укороченные тексты."""
+    Компактный системный промпт, последние 6 реплик и укороченные тексты.
+    Свежую картинку последнего хода НЕ режем: без неё модель слепая и
+    начинает выдумывать содержимое фото по старой памяти."""
     if system_instruction_override is None:
         try:
             if chat_id is not None and user_id is not None:
@@ -1101,7 +1103,8 @@ def _trim_uncensored_payload(contents: list[dict[str, Any]], base_context: str,
     else:
         ctx = base_context[:4000]
     trimmed: list[dict[str, Any]] = []
-    for item in contents[-UNCENSORED_HISTORY_MESSAGES:]:
+    tail = contents[-UNCENSORED_HISTORY_MESSAGES:]
+    for pos, item in enumerate(tail):
         role = item.get("role")
         parts = item.get("parts")
         new_parts: list[dict[str, Any]] = []
@@ -1113,7 +1116,10 @@ def _trim_uncensored_payload(contents: list[dict[str, Any]], base_context: str,
                 if isinstance(text, str):
                     cap = UNCENSORED_USER_CHARS if role == "user" else UNCENSORED_MODEL_CHARS
                     new_parts.append({"text": text[:cap]})
-                # inline-картинки и прочие блоки не тащим — экономим токены.
+                elif pos == len(tail) - 1 and isinstance(p.get("inline_data"), dict):
+                    # Картинка свежего хода одна и нужна модели сейчас;
+                    # старые inline_data из истории не тащим — экономим токены.
+                    new_parts.append({"inline_data": p["inline_data"]})
         if new_parts:
             trimmed.append({"role": role, "parts": new_parts})
     if not trimmed:

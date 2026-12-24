@@ -24,6 +24,7 @@ from src.discord_cmds import (
     get_avatar_description_ds,
     search_with_anim_ds,
     send_ds_ai_response,
+    fetch_media_by_id_ds,
 )
 from src.looks import (
     create_battle_infographic,
@@ -69,6 +70,8 @@ from src.util import (
     voice_recv,
     voice_text_channels,
     wants_drawing,
+    wants_reference_image,
+    recent_media_for_followup,
 
     AUTHORIZED_UPDATERS,
     DONATE_URL,
@@ -646,6 +649,22 @@ async def on_message(message: discord.Message) -> None:
                         except Exception as e:
                             logger.warning(f"ds reply media: {e}")
                         break
+            # «посмотри фото» без реплая и короткие продолжения сразу после
+            # своего фото: в текстовой памяти от фото остаётся только
+            # «[с медиа]», поэтому подмешиваем байты последнего медиа.
+            # Обычную просьбу нарисовать что-то новое сюда не цепляем.
+            if ref_bytes is None and not (
+                wants_drawing(message.content)
+                and not wants_reference_image(message.content)
+            ):
+                recent_media = recent_media_for_followup(
+                    f"ds_{chat_id}", display_name, message.content)
+                if recent_media and recent_media.get("message_id") is not None:
+                    try:
+                        ref_bytes, _ref_kind = await fetch_media_by_id_ds(
+                            chat_id, int(recent_media["message_id"]))
+                    except Exception as e:
+                        logger.warning(f"ds recent media followup: {e}")
             # Генерация по тексту не должна внезапно превращаться в правку
             # чужого старого фото: референс — только вложение/реплай сообщения.
             messages = memory_to_messages(get_chat_memory(f"ds_{chat_id}"))

@@ -1318,6 +1318,59 @@ def wants_reference_image(text: str | None) -> bool:
     return bool(REFERENCE_INTENT_PATTERN.search(text))
 
 
+_MEDIA_NOUN = (r'(?:фото\w*|фотк\w*|фотографи\w*|картинк\w*|изображени\w*|скрин\w*|'
+              r'гифк\w*|стикер\w*|photo|picture|image|screenshot|pic\b|gif\b|sticker)')
+_MEDIA_LOOK_VERB = (r'(?:посмотри\w*|глянь\w*|взгляни\w*|смотри\w*|рассмотри\w*|опиши\w*|'
+                    r'проанализир\w*|разбери\w*|look|see|check|describe|analyze)')
+MEDIA_LOOK_PATTERN = re.compile(
+    rf'(?i)(?:{_MEDIA_LOOK_VERB}[^.!?\n]{{0,40}}?{_MEDIA_NOUN}'
+    rf'|{_MEDIA_NOUN}[^.!?\n]{{0,40}}?{_MEDIA_LOOK_VERB}'
+    rf'|что\s+(?:там\s+)?(?:на\s+)?{_MEDIA_NOUN}\b'
+    rf'|(?:на\s+)?(?:этом|этой|том|той)\s+(?:фото|фотк\w*|картинк\w*|изображени\w*|скрине|гифк\w*)'
+    rf'|what(?:\'s)?\s+(?:in|on)\s+(?:the|this)\s+(?:photo|picture|image|screenshot|gif)'
+    rf'|(?:in|on)\s+(?:the|this)\s+(?:photo|picture|image|screenshot)\b[^.!?\n]{{0,30}}?\bwhat\b)'
+)
+
+
+def asks_about_recent_media(text: str | None) -> bool:
+    """Явно ли пользователь просит посмотреть/описать присланное фото."""
+    if not text:
+        return False
+    return bool(MEDIA_LOOK_PATTERN.search(text))
+
+
+def recent_media_for_followup(chat_key: str, sender_display: str | None,
+                              text: str | None) -> dict[str, Any] | None:
+    """Последнее медиа чата, которое уместно снова показать модели.
+
+    Свежее фото видно модели только в том ходе, где оно пришло: в текстовой
+    памяти остаётся лишь «[с медиа: фото]». Поэтому на явную просьбу
+    «посмотри фото» и на короткое продолжение сразу после своего фото
+    («подумай», «и что там») подмешиваем байты этого фото обратно.
+    """
+    hist = list(chat_media_history.get(chat_key, []))
+    if not hist:
+        return None
+    explicit = asks_about_recent_media(text)
+    mem = list(get_chat_memory(chat_key))
+    for item in reversed(hist):
+        if str(item.get("type") or "") not in ("photo", "video", "animation", "sticker", "document"):
+            continue
+        mid = item.get("message_id")
+        idx = next((i for i, e in enumerate(mem)
+                    if mid is not None and e.get("message_id") == mid), None)
+        if idx is None:
+            return None
+        distance = len(mem) - 1 - idx
+        if explicit and distance <= 12:
+            return item
+        same_sender = bool(sender_display) and str(item.get("sender") or "") == sender_display
+        if same_sender and distance <= 3:
+            return item
+        return None
+    return None
+
+
 _VIDEO_NOUN = r'(?:видео\w*|видос\w*|ролик\w*|клип\w*|видеоролик\w*|video)'
 _VIDEO_VERB = (r'(?:сделай\w*|создай\w*|сгенерируй\w*|запили\w*|запиши\w*|сними\w*|скинь\w*|'
                r'пришли\w*|давай\w*|хочу\w*|нужн\w*|можешь|сможешь|оживи\w*|анимир\w*|'
